@@ -30,9 +30,17 @@ function pgStore(url) {
   return {
     kind: 'postgres',
     async load() {
-      await ready;
-      const r = await pool.query("SELECT v FROM kv WHERE k='db'");
-      return r.rows[0] ? r.rows[0].v : null;
+      try {
+        await ready;
+        const r = await pool.query("SELECT v FROM kv WHERE k='db'");
+        return r.rows[0] ? r.rows[0].v : null;
+      } catch (e) {
+        console.error('\n*** CONNESSIONE AL DATABASE FALLITA: ' + e.message);
+        console.error('*** Controlla DATABASE_URL su Render. Con Supabase usa la stringa "Session pooler":');
+        console.error('***   postgresql://postgres.<ID-PROGETTO>:<PASSWORD>@aws-0-<regione>.pooler.supabase.com:5432/postgres');
+        console.error('*** (utente "postgres.<ID-PROGETTO>", password senza parentesi quadre; caratteri speciali vanno codificati)\n');
+        throw e;
+      }
     },
     async save(doc) {
       await ready;
