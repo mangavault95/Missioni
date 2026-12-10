@@ -1204,8 +1204,11 @@ async function initMap() {
   window.__map = map;
   syncMarkers();
   map.on('styleimagemissing', e => addPoiImage(e.id));
-  const POI_LAYERS = ['poi-main', 'poi-other'];
-  const poiAt = pt => map.queryRenderedFeatures([[pt.x - 14, pt.y - 14], [pt.x + 14, pt.y + 14]], { layers: POI_LAYERS })[0];
+  const POI_LAYERS = ['myplaces', 'poi-main', 'poi-other'];
+  const poiAt = pt => map.queryRenderedFeatures([[pt.x - 14, pt.y - 14], [pt.x + 14, pt.y + 14]], { layers: POI_LAYERS }).filter(f => !f.state?.hidden)[0];
+  map.on('data', e => { if (e.sourceId === 'omt' && e.dataType === 'source') poiDirty = true; });
+  map.on('idle', () => { if (poiDirty) { poiDirty = false; hideCoveredPois(); } });
+  map.on('load', () => syncMarkers());
   map.on('click', e => {
     const f = poiAt(e.point);
     if (ui.mapPick) {
@@ -1245,13 +1248,11 @@ function syncMarkers() {
   if (!map || !S) return;
   for (const v of markers.values()) v.keep = false;
   const rp = refPos(); const rpk = rp ? `${rp.lat.toFixed(4)},${rp.lng.toFixed(4)}` : '';
-  // casa
-  if (S.settings.home) { const h = S.settings.home; setMarker('home', [h.lng, h.lat], 'h' + h.lat + h.lng, () => mkBlip('casa', 'home', 'Casa'), null, 'center'); }
-  // luoghi salvati
-  // un luogo salvato con sopra una missione attiva: si mostra solo la missione
-  const missionSpots = S.missions.filter(m => m.status === 'attiva').flatMap(m => m.objectives.filter(o => o.place && !o.done).map(o => o.place));
-  const covered = p => missionSpots.some(q => haversine(p, q) < 40);
-  for (const p of S.places) if (!covered(p)) setMarker('p:' + p.id, [p.lng, p.lat], p.name + p.type, () => mkBlip(p.type, '', p.name), null, 'center');
+  // casa e luoghi salvati (simboli della mappa); sotto una missione attiva si mostra solo la missione
+  const spots = missionSpots();
+  const covered = p => spots.some(q => haversine(p, q) < 40);
+  syncMyPlaces(covered);
+  hideCoveredPois();
   // appuntamenti nei prossimi 7 giorni
   for (const e of S.events) if (e.place && e.start > Date.now() - 3600000 && e.start < Date.now() + 7 * 86400000)
     setMarker('e:' + e.id, [e.place.lng, e.place.lat], e.title + e.start, () => mkBlip('cal', 'event', `${e.title} · ${fmtDay(e.start)} ${fmtTime(e.start)}`), () => { go('calendario'); A.editEvent({ id: e.id }, null, { target: document.body }); }, 'center');
@@ -1283,14 +1284,14 @@ function syncMarkers() {
 const poiImgs = {};
 function loadPoiImages() {
   const make = (name, iconName, small) => new Promise(res => {
-    const inner = icon(iconName).replace('<svg ', '<svg x="11" y="11" width="18" height="18" ').replace(/currentColor/g, '#f27ebd');
-    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40" viewBox="0 0 40 40"><circle cx="20" cy="20" r="${small ? 14 : 17}" fill="#15162d" stroke="#ffffff" stroke-width="2.5"/>${small ? '<circle cx="20" cy="20" r="4.5" fill="#f27ebd"/>' : inner}</svg>`;
+    const inner = icon(iconName).replace('<svg ', '<svg x="11" y="11" width="18" height="18" ').replace(/currentColor/g, '#ffffff').replace('stroke-width="2"', 'stroke-width="2.3"');
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40" viewBox="0 0 40 40"><circle cx="20" cy="21" r="${small ? 13 : 17}" fill="rgba(0,0,0,.25)"/><circle cx="20" cy="20" r="${small ? 13 : 17}" fill="#1b1c3b" stroke="#ffffff" stroke-width="2"/>${small ? '<circle cx="20" cy="20" r="4" fill="#ffffff"/>' : inner}</svg>`;
     const img = new Image(40, 40);
     img.onload = () => { poiImgs[name] = img; res(); };
     img.onerror = res;
     img.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg);
   });
-  return Promise.all([...Object.keys(POI_CATS).map(k => make('poi-' + k, k)), make('poi-pin', 'pin', true)]);
+  return Promise.all([...Object.keys(POI_CATS).map(k => make('poi-' + k, k)), make('poi-casa', 'casa'), make('poi-mio', 'star'), make('poi-pin', 'pin', true)]);
 }
 function addPoiImage(id) { if (poiImgs[id] && !map.hasImage(id)) map.addImage(id, poiImgs[id], { pixelRatio: 2 }); }
 const POI_LABEL = { spesa: 'Alimentari', farmacia: 'Salute', tabacchi: 'Tabacchi', posta: 'Posta', vestiti: 'Lavanderia', cibo: 'Cibo', bimba: 'Bimbi', pin: 'Luogo' };
@@ -1298,8 +1299,42 @@ const POI_SUB = { supermarket: 'Supermercato', convenience: 'Minimarket', greeng
   pharmacy: 'Farmacia', chemist: 'Drogheria', doctors: 'Medico', clinic: 'Clinica', hospital: 'Ospedale', dentist: 'Dentista', tobacco: 'Tabaccheria', newsagent: 'Edicola',
   post_office: 'Ufficio postale', parcel_locker: 'Locker pacchi', laundry: 'Lavanderia', dry_cleaning: 'Tintoria', restaurant: 'Ristorante', fast_food: 'Fast food', cafe: 'Caffè',
   bar: 'Bar', ice_cream: 'Gelateria', kindergarten: 'Asilo', childcare: 'Nido', baby_goods: 'Articoli per bambini', toys: 'Giocattoli' };
-const MISSION_FOR = { spesa: 'spesa', farmacia: 'farmacia', tabacchi: 'pacco', posta: 'posta', vestiti: 'vestiti', cibo: 'cibo', bimba: 'bimba', pin: 'cuore' };
+const MISSION_FOR = { spesa: 'spesa', farmacia: 'farmacia', tabacchi: 'pacco', posta: 'posta', vestiti: 'vestiti', cibo: 'cibo', bimba: 'bimba', casa: 'casa', pin: 'cuore' };
+const PLACE_ICON = { casa: 'poi-casa', spesa: 'poi-spesa', farmacia: 'poi-farmacia', tabacchi: 'poi-tabacchi', posta: 'poi-posta', vestiti: 'poi-vestiti', cibo: 'poi-cibo', bimba: 'poi-bimba', pin: 'poi-mio' };
+// luoghi salvati e casa come simboli della mappa (stesso stile dei negozi)
+function syncMyPlaces(covered) {
+  const src = map?.getSource('myplaces');
+  if (!src) return;
+  const feats = [];
+  const h = S.settings.home;
+  if (h && !covered(h)) feats.push({ type: 'Feature', geometry: { type: 'Point', coordinates: [h.lng, h.lat] }, properties: { pid: 'home', name: 'Casa', type: 'casa', icon: 'poi-casa' } });
+  for (const p of S.places) if (!covered(p)) feats.push({ type: 'Feature', geometry: { type: 'Point', coordinates: [p.lng, p.lat] }, properties: { pid: p.id, name: p.name, type: p.type, icon: PLACE_ICON[p.type] || 'poi-mio' } });
+  src.setData({ type: 'FeatureCollection', features: feats });
+}
+// i punti della mappa sotto una missione attiva vengono nascosti: resta solo la missione
+let poiDirty = false, hiddenPois = new Set();
+function missionSpots() { return S.missions.filter(m => m.status === 'attiva').flatMap(m => m.objectives.filter(o => o.place && !o.done).map(o => o.place)); }
+function hideCoveredPois() {
+  if (!map?.getSource('omt')) return;
+  const spots = missionSpots();
+  const next = new Set();
+  if (spots.length) {
+    for (const f of map.querySourceFeatures('omt', { sourceLayer: 'poi' })) {
+      if (f.id == null || f.geometry.type !== 'Point') continue;
+      const [lng, lat] = f.geometry.coordinates;
+      if (spots.some(q => haversine({ lat, lng }, q) < 35)) next.add(f.id);
+    }
+  }
+  for (const id of hiddenPois) if (!next.has(id)) map.setFeatureState({ source: 'omt', sourceLayer: 'poi', id }, { hidden: false });
+  for (const id of next) map.setFeatureState({ source: 'omt', sourceLayer: 'poi', id }, { hidden: true });
+  hiddenPois = next;
+}
+const PLACE_LABEL = Object.fromEntries(PLACE_TYPES);
 function poiInfo(f) {
+  if (f.layer.id === 'myplaces') {
+    const [lng, lat] = f.geometry.coordinates, t = f.properties.type;
+    return { lat, lng, name: f.properties.name, cat: t, kind: f.properties.pid === 'home' ? 'Casa' : PLACE_LABEL[t] || 'Luogo salvato', saved: true };
+  }
   const sub = f.properties.subclass;
   const cat = Object.keys(POI_CATS).find(k => POI_CATS[k].includes(sub)) || 'pin';
   const [lng, lat] = f.geometry.coordinates;
@@ -1324,7 +1359,7 @@ async function openPoiPopup(f) {
   const p = poiInfo(f);
   closePopup(); poiPopup?.remove();
   ui.poi = { ...p, label: p.name };
-  const saved = S.places.some(x => haversine(x, p) < 25);
+  const saved = p.saved || S.places.some(x => haversine(x, p) < 25);
   const html = `<div class="popcard"><div class="mcard">
       <div class="sub">${esc(p.kind)}</div>
       <div class="hd"><span class="av" style="background:#15162d;color:var(--pink);border:1px solid var(--pink)">${icon(p.cat)}</span><h3>${esc(p.name)}</h3></div>

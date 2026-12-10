@@ -38,7 +38,8 @@ const poiText = {
   'text-field': ['coalesce', ['get', 'name:it'], ['get', 'name']], 'text-font': ['Noto Sans Bold'], 'text-size': 11,
   'text-anchor': 'top', 'text-offset': [0, 1.1], 'text-max-width': 8, 'text-optional': true,
 };
-const poiPaint = { 'text-color': '#3a2f63', 'text-halo-color': '#ffffff', 'text-halo-width': 1.6 };
+const hiddenOpacity = ['case', ['boolean', ['feature-state', 'hidden'], false], 0, 1];
+const poiPaint = { 'text-color': '#2a2d55', 'text-halo-color': '#ffffff', 'text-halo-width': 1.6, 'icon-opacity': hiddenOpacity, 'text-opacity': hiddenOpacity };
 
 export function buildStyle() {
   return {
@@ -46,6 +47,7 @@ export function buildStyle() {
     glyphs: 'https://tiles.openfreemap.org/fonts/{fontstack}/{range}.pbf',
     sources: {
       omt: { type: 'vector', url: 'https://tiles.openfreemap.org/planet' },
+      myplaces: { type: 'geojson', data: { type: 'FeatureCollection', features: [] } },
     },
     layers: [
       { id: 'bg', type: 'background', paint: { 'background-color': C.land } },
@@ -123,6 +125,10 @@ export function buildStyle() {
         filter: ['all', ['has', 'name'], ['in', ['get', 'subclass'], ['literal', allCat]]],
         layout: { 'icon-image': iconExpr, 'symbol-sort-key': ['get', 'rank'], ...poiText },
         paint: poiPaint },
+      // luoghi salvati da voi: stesso aspetto dei punti della mappa, sempre visibili
+      { id: 'myplaces', type: 'symbol', source: 'myplaces', minzoom: 11,
+        layout: { 'icon-image': ['get', 'icon'], 'icon-allow-overlap': true, 'symbol-sort-key': 0, ...poiText, 'text-optional': true },
+        paint: { 'text-color': '#2a2d55', 'text-halo-color': '#ffffff', 'text-halo-width': 1.6 } },
       { id: 'place-small', type: 'symbol', source: 'omt', 'source-layer': 'place', minzoom: 11,
         filter: ['in', ['get', 'class'], ['literal', ['suburb', 'quarter', 'neighbourhood', 'village', 'hamlet']]],
         layout: { 'text-field': ['coalesce', ['get', 'name:it'], ['get', 'name']], 'text-font': ['Noto Sans Bold'],

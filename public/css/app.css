@@ -174,19 +174,19 @@ svg { width: 1em; height: 1em; display: block; }
 .mk { width: 56px; height: 64px; cursor: pointer; }
 .mk .ring { position: absolute; left: 3px; top: 0; width: 50px; height: 50px; animation: spin 7s linear infinite; }
 .mk .ring circle { fill: none; stroke: #fff; stroke-width: 3; stroke-linecap: round; filter: drop-shadow(0 0 2px rgba(0,0,0,.4)); }
-.mk .drop { position: absolute; left: 12px; top: 8px; width: 32px; height: 32px; background: #15162d; border: 2px solid #0b0c1d; border-radius: 50% 50% 50% 0; transform: rotate(-45deg); box-shadow: 0 3px 8px rgba(0,0,0,.45); }
-.mk .ic { position: absolute; left: 12px; top: 8px; width: 32px; height: 32px; display: grid; place-items: center; color: var(--pink); }
+.mk .drop { position: absolute; left: 12px; top: 8px; width: 32px; height: 32px; background: var(--pink); border: 2px solid #ffffff; border-radius: 50% 50% 50% 0; transform: rotate(-45deg); box-shadow: 0 3px 8px rgba(0,0,0,.45); }
+.mk .ic { position: absolute; left: 12px; top: 8px; width: 32px; height: 32px; display: grid; place-items: center; color: #15162d; }
 .mk .ic svg { width: 17px; height: 17px; stroke-width: 2.3; }
-.mk .hb { position: absolute; left: 36px; top: 2px; width: 17px; height: 17px; background: var(--pink); border-radius: 50%; display: grid; place-items: center; color: #fff; border: 1.5px solid #fff; }
+.mk .hb { position: absolute; left: 36px; top: 2px; width: 17px; height: 17px; background: #15162d; border-radius: 50%; display: grid; place-items: center; color: #fff; border: 1.5px solid #fff; }
 .mk .hb svg { width: 9px; height: 9px; }
 .mk .dist { position: absolute; top: 50px; left: 50%; transform: translateX(-50%); font-family: var(--cond); font-weight: 800; font-size: 15px; color: #fff; white-space: nowrap; text-shadow: -1px -1px 0 #15162d, 1px -1px 0 #15162d, -1px 1px 0 #15162d, 1px 1px 0 #15162d, 0 2px 3px rgba(0,0,0,.5); }
-.mk.other .drop { background: #2a2c52; }
-.mk.other .ic { color: #b9bde6; }
+.mk.other .drop { background: #ffffff; border-color: #15162d; }
+.mk.other .ic { color: #15162d; }
 .mk.other .hb { background: #7c80b8; }
 .mk.other .ring { display: none; }
-.mk.draft .drop { background: var(--pink); }
+.mk.draft .drop { background: var(--pink); opacity: .85; }
 .mk.draft .ic { color: #15162d; }
-.mk.sel .ring circle { stroke: var(--pink); }
+.mk.sel .ring circle { stroke: #15162d; }
 @keyframes spin { to { transform: rotate(360deg); } }
 
 .blip { width: 26px; height: 26px; border-radius: 50%; background: #15162d; border: 2px solid #fff; display: grid; place-items: center; color: #fff; box-shadow: 0 2px 6px rgba(0,0,0,.4); cursor: pointer; }
