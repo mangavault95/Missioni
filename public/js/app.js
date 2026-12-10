@@ -97,6 +97,7 @@ async function showLogin(msg) {
     app.innerHTML = `<div class="splash"><div class="box">
       <div class="logo">Missioni</div>
       <div class="logo-sub">Configura la partita</div>
+      ${st.ephemeral ? '<div class="card" style="border-left:3px solid var(--red);font-size:13px;margin-bottom:10px"><b>⚠ Database non collegato.</b> Imposta DATABASE_URL su Render prima di iniziare, altrimenti i dati andranno persi.</div>' : ''}
       <div class="label">Nome della famiglia</div>
       <input class="input" data-bind="setup.household" placeholder="Es. Casa Rossi">
       <div class="label">Giocatore 1</div>

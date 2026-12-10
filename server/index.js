@@ -131,6 +131,8 @@ app.get('/api/status', (req, res) => {
   res.json({
     setup: db.setup,
     household: db.settings.household,
+    storage: store.kind === 'postgres' ? 'database' : 'file',
+    ephemeral: EPHEMERAL,
     users: db.users.map(u => ({ id: u.id, name: u.name, initial: u.initial, color: u.color })),
   });
 });
