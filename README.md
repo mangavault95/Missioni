@@ -54,3 +54,11 @@ c'è una tua missione attiva.
 Apri il sito in Safari › Condividi › **Aggiungi alla schermata Home**, poi apri l'app da lì
 e attiva le notifiche da PROFILO. Su iOS le web app non ricevono la posizione in background:
 gli avvisi di prossimità funzionano con l'app aperta (le push dal server arrivano sempre).
+
+## Calendario di iPhone
+
+- **iPhone → app**: nell'Agenda, *Collega calendario* accetta il link `webcal://` di un
+  calendario iCloud reso pubblico (Calendario › Calendari › ⓘ › Calendario pubblico).
+  Gli eventi (anche ricorrenti) si aggiornano ogni 15 minuti, in sola lettura.
+- **App → iPhone**: `/api/calendar.ics?k=…` è un feed a cui iscriversi dal Calendario di iPhone
+  (appuntamenti dell'app e missioni con scadenza).

@@ -497,8 +497,9 @@ function viewCalendar() {
   if (!c.month) { const d = new Date(); c.month = new Date(d.getFullYear(), d.getMonth(), 1).getTime(); }
   const m0 = new Date(c.month);
   const first = new Date(m0); const offset = (first.getDay() + 6) % 7; first.setDate(1 - offset);
+  const items = calItems();
   const byDay = {};
-  for (const e of S.events) (byDay[dayKey(e.start)] ||= []).push(e);
+  for (const e of items) (byDay[dayKey(e.start)] ||= []).push(e);
   const cells = [];
   const total = Math.ceil((offset + new Date(m0.getFullYear(), m0.getMonth() + 1, 0).getDate()) / 7) * 7;
   for (let i = 0; i < total; i++) {
@@ -508,7 +509,7 @@ function viewCalendar() {
     cells.push(`<button class="${d.getMonth() !== m0.getMonth() ? 'out' : ''} ${k === dayKey(Date.now()) ? 'today' : ''} ${k === c.sel ? 'sel' : ''}" data-act="calSel" data-k="${k}">${d.getDate()}${n ? `<span class="dots">${'<i></i>'.repeat(Math.min(n, 3))}</span>` : ''}</button>`);
   }
   const dayEvents = (byDay[c.sel] || []).sort((a, b) => a.start - b.start);
-  const upcoming = S.events.filter(e => e.start >= startOfDay(Date.now())).sort((a, b) => a.start - b.start).slice(0, 6);
+  const upcoming = items.filter(e => e.start >= startOfDay(Date.now())).sort((a, b) => a.start - b.start).slice(0, 8);
   const selTs = new Date(c.sel + 'T12:00').getTime();
   return `
     ${headRow()}
@@ -519,11 +520,39 @@ function viewCalendar() {
     ${dayEvents.length ? dayEvents.map(eventRow).join('') : '<div class="muted">Nessun appuntamento.</div>'}
     <div class="h2">Prossimi</div>
     ${upcoming.length ? upcoming.map(e => eventRow(e, true)).join('') : '<div class="muted">Niente in programma.</div>'}
+    <div class="h2">Calendari iPhone</div>
+    <div class="list">${S.calendars.map(c => `<div class="li"><span class="ic" style="color:${esc(c.color)}">${ICONS.cal}</span><div class="t"><b>${esc(c.name)}</b>
+      <small>${c.lastError ? `<span class="neg">Errore: ${esc(c.lastError)}</span>` : `${c.count || 0} eventi · aggiornato ${c.lastSync ? ago(c.lastSync) : '—'}`}</small></div>
+      <button class="del" data-act="delCalendar" data-id="${c.id}">${ICONS.trash}</button></div>`).join('') || '<div class="muted" style="padding:6px 0">Collega il vostro calendario condiviso di iPhone per vederne gli eventi qui.</div>'}</div>
+    <div class="btns">
+      <button class="btn ghost sm" data-act="sheet" data-type="calendar">${ICONS.plus} Collega calendario</button>
+      ${S.calendars.length ? `<button class="btn ghost sm" data-act="syncCalendars">Aggiorna</button>` : ''}
+    </div>
+    <button class="btn ghost sm" style="width:100%;margin-top:8px" data-act="sheet" data-type="icsfeed">${ICONS.share} Appuntamenti dell'app nel Calendario iPhone</button>
     <div class="stick"><button class="btn primary" data-act="newEvent">${ICONS.plus} Nuovo appuntamento</button></div>`;
 }
 const CATEG = { generale: 'Generale', medico: 'Medico', bimba: 'Bimba', lavoro: 'Lavoro', casa: 'Casa', svago: 'Svago' };
 const CATCOL = { generale: '#f27ebd', medico: '#ff5a6e', bimba: '#ffd166', lavoro: '#7ad3f0', casa: '#5fdc8a', svago: '#b48cff' };
+function calItems() {
+  const ext = [];
+  ui.extMap = {};
+  for (const e of S.extEvents || []) {
+    const cal = S.calendars.find(c => c.id === e.cal) || {};
+    const base = { ...e, ext: true, color: cal.color, calName: cal.name };
+    if (e.allDay) {
+      let d = new Date(e.date + 'T00:00');
+      const end = e.endDate ? new Date(e.endDate + 'T00:00') : new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1);
+      let n = 0;
+      do { const it = { ...base, start: d.getTime(), id: e.id + ':' + n }; ext.push(it); ui.extMap[it.id] = it; d = new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1); n++; } while (d < end && n < 60);
+    } else { ext.push(base); ui.extMap[base.id] = base; }
+  }
+  return [...S.events, ...ext];
+}
 function eventRow(e, withDay) {
+  if (e.ext) return `<div class="ev" style="border-left-color:${esc(e.color || '#7ad3f0')}" data-act="extEvent" data-id="${esc(e.id)}">
+    <div class="tm">${e.allDay ? 'Tutto<br>il dì' : fmtTime(e.start)}</div>
+    <div class="t"><b>${esc(e.title)}</b><small>${withDay ? fmtDay(e.start) + ' · ' : ''}${esc(e.calName || 'iPhone')}${e.location ? ' · ' + esc(e.location.split('\n')[0]) : ''}</small></div>
+    <span class="tag grey">iPhone</span></div>`;
   const who = e.who === 'entrambi' ? 'Entrambi' : user(e.who).name;
   return `<div class="ev" style="border-left-color:${CATCOL[e.category] || 'var(--pink)'}" data-act="editEvent" data-id="${e.id}">
     <div class="tm">${e.allDay ? 'Tutto<br>il dì' : fmtTime(e.start)}</div>
@@ -678,6 +707,7 @@ function viewProfile() {
     <button class="btn danger" data-act="logout">Esci</button>`;
 }
 
+function icsUrl() { return `${location.origin}/api/calendar.ics?k=${S.shortcutKey}`; }
 function arriveUrl(placeId) { return `${location.origin}/api/arrive?k=${S.shortcutKey}&place=${placeId}`; }
 function shortcutSection() {
   const list = [...(S.settings.home ? [{ id: 'home', name: 'Casa', type: 'casa' }] : []), ...S.places];
@@ -779,6 +809,39 @@ const SHEETS = {
       <div class="label">Posizione</div>
       ${placePicker('newplace')}
       <div style="height:14px"></div><button class="btn primary" data-act="savePlaceSheet">${ICONS.star} Salva luogo</button>`,
+  },
+  calendar: {
+    title: () => 'Collega calendario',
+    body: d => `
+      <div class="card" style="font-size:13px;line-height:1.5">
+        Su iPhone, da chi ha <b>creato</b> il calendario condiviso:<br>
+        <b class="kbd">1.</b> App <b>Calendario</b> › <b>Calendari</b> (in basso) › tocca <b>ⓘ</b> accanto al calendario.<br>
+        <b class="kbd">2.</b> Attiva <b>Calendario pubblico</b> › <b>Condividi link…</b> › <b>Copia</b>.<br>
+        <b class="kbd">3.</b> Incolla qui sotto il link (inizia con <i>webcal://</i>).<br>
+        <span class="muted">Chi ha il link può vedere gli eventi: non condividerlo. Gli eventi si aggiornano ogni 15 minuti e qui sono in sola lettura.</span>
+      </div>
+      <div class="label">Nome</div><input class="input" data-bind="sheet.data.name" value="${esc(d.name || '')}" placeholder="Famiglia">
+      <div class="label">Link del calendario</div><input class="input" data-bind="sheet.data.url" value="${esc(d.url || '')}" placeholder="webcal://p…-caldav.icloud.com/published/2/…" autocapitalize="off" autocorrect="off">
+      <div class="label">Colore</div>
+      <div class="seg">${['#7ad3f0', '#5fdc8a', '#ffd166', '#b48cff', '#ff6b6b', '#f27ebd'].map(c => `<button class="${d.color === c ? 'on' : ''}" style="background:${c};width:44px" data-act="seg" data-path="sheet.data.color" data-val="${c}">${d.color === c ? ICONS.check : ''}</button>`).join('')}</div>
+      <div style="height:14px"></div><button class="btn primary" data-act="saveCalendar">${ICONS.cal} Collega</button>`,
+  },
+  extEvent: {
+    title: () => 'Evento iPhone',
+    body: d => `
+      <div class="mcard"><div class="sub">${esc(d.calName || 'Calendario iPhone')}</div><div class="hd"><h3>${esc(d.title)}</h3></div>
+        <p>${d.allDay ? `${fmtDay(d.start)} · tutto il giorno` : `${fmtDay(d.start)} · ${fmtTime(d.start)}${d.end ? '–' + fmtTime(d.end) : ''}`}</p>
+        ${d.location ? `<div class="ft">${ICONS.pin}<span class="grow">${esc(d.location)}</span></div>` : ''}
+        ${d.notes ? `<p class="muted">${esc(d.notes)}</p>` : ''}</div>
+      ${d.location ? `<div class="btns"><a class="btn ghost" href="https://maps.apple.com/?q=${encodeURIComponent(d.location)}" target="_blank" rel="noopener">${ICONS.nav} Apri in Mappe</a></div>` : ''}
+      <div class="note">Per modificarlo usa l'app Calendario di iPhone.</div>`,
+  },
+  icsfeed: {
+    title: () => 'Nel Calendario iPhone',
+    body: () => `
+      <div class="note">Gli appuntamenti creati qui (e le tue missioni con scadenza) compaiono nell'app Calendario di iPhone, aggiornati in automatico.</div>
+      <div class="btns"><a class="btn primary" href="${icsUrl().replace(/^https?/, 'webcal')}">${ICONS.cal} Iscriviti</a><button class="btn ghost" data-act="copyIcs">Copia link</button></div>
+      <div class="card" style="font-size:13px;line-height:1.5">Se <b>Iscriviti</b> non apre il Calendario: <b>Impostazioni</b> › <b>App</b> › <b>Calendario</b> › <b>Account calendario</b> › <b>Aggiungi account</b> › <b>Altro</b> › <b>Aggiungi calendario sottoscritto</b> e incolla il link copiato.</div>`,
   },
   event: {
     title: d => d.id ? 'Appuntamento' : 'Nuovo appuntamento',
@@ -936,6 +999,18 @@ const A = {
     const e = S.events.find(x => x.id === d.id);
     openSheet('event', { ...e, date: dayKey(e.start), time: fmtTime(e.start), place: e.place ? { ...e.place } : null });
   },
+  extEvent(d) { const e = ui.extMap?.[d.id]; if (e) openSheet('extEvent', { ...e }); },
+  async saveCalendar() {
+    const d = ui.sheet.data;
+    if (!d.url) return toast('MANCA IL LINK', 'Incolla il link del calendario', 'err');
+    toast('COLLEGAMENTO…', 'Sto leggendo il calendario');
+    const c = await api('POST', '/api/calendars', d);
+    toast('CALENDARIO COLLEGATO', `${c.name} · ${c.count} eventi`);
+    closeSheet(); await refresh(); renderPanel(true);
+  },
+  async delCalendar(d) { if (!confirm('Scollegare questo calendario? (Su iPhone non cambia nulla)')) return; await api('DELETE', '/api/calendars/' + d.id); await refresh(); },
+  async syncCalendars() { await api('POST', '/api/calendars/sync'); await refresh(); toast('CALENDARI AGGIORNATI'); },
+  async copyIcs() { try { await navigator.clipboard.writeText(icsUrl()); toast('LINK COPIATO'); } catch { prompt('Copia questo link:', icsUrl()); } },
   evAllDay() { ui.sheet.data.allDay = !ui.sheet.data.allDay; renderSheet(); },
   async saveEvent() {
     const d = ui.sheet.data;
@@ -957,6 +1032,8 @@ const A = {
     else if (d.type === 'medtype') openSheet('medtype', { name: '', dose: '', unit: 'ml', intervalH: 6 });
     else if (d.type === 'transfer') openSheet('transfer', { amount: 500, note: '' });
     else if (d.type === 'reward') openSheet('reward', { title: '', price: 3000 });
+    else if (d.type === 'calendar') openSheet('calendar', { name: 'Famiglia', url: '', color: '#7ad3f0' });
+    else if (d.type === 'icsfeed') openSheet('icsfeed', {});
     else if (d.type === 'place') openSheet('place', { name: '', type: 'pin', place: null });
   },
   pickMed(d) { const mt = S.medTypes.find(x => x.id === d.id); const cur = ui.sheet.data; ui.sheet.data = { ...medData(mt, cur.time), notes: cur.notes }; renderSheet(); },

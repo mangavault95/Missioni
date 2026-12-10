@@ -8,6 +8,7 @@
   },
   "dependencies": {
     "express": "^4.22.3",
+    "ical-expander": "^3.2.0",
     "maplibre-gl": "^5.24.1",
     "pg": "^8.23.1",
     "web-push": "^4.0.0"

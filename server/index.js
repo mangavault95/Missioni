@@ -4,6 +4,7 @@ const crypto = require('crypto');
 const path = require('path');
 const webpush = require('web-push');
 const { createStore } = require('./store');
+const { fetchCalendar, buildIcs } = require('./ical');
 
 const PORT = process.env.PORT || 3000;
 const store = createStore();
@@ -41,6 +42,7 @@ function emptyDb() {
     diapers: [],
     rewards: [],
     locations: {},        // userId -> {lat,lng,ts}
+    calendars: [],        // calendari esterni {id,url,name,color,lastSync,lastError,count}
   };
 }
 
@@ -105,7 +107,7 @@ const EPHEMERAL = !!process.env.RENDER && !process.env.DATABASE_URL;
 
 function publicState(userId) {
   const { pinHash, tokens, vapid, pushSubs, shortcutKeys, ...rest } = db;
-  return { ...rest, me: userId, pushKey: db.vapid.publicKey, hasPush: (pushSubs[userId] || []).length > 0, shortcutKey: shortcutKey(userId), ephemeral: EPHEMERAL };
+  return { ...rest, extEvents: Object.values(extEvents).flat(), me: userId, pushKey: db.vapid.publicKey, hasPush: (pushSubs[userId] || []).length > 0, shortcutKey: shortcutKey(userId), ephemeral: EPHEMERAL };
 }
 
 function tx(userId, amount, label, ref) {
@@ -501,6 +503,54 @@ setInterval(() => {
   if (changed) persist();
 }, 30000);
 
+// ---------------------------------------------------------------- calendari esterni (iCloud ecc.)
+const extEvents = {}; // calId -> [eventi], solo in memoria
+async function syncCalendar(cal) {
+  try {
+    extEvents[cal.id] = await fetchCalendar(cal);
+    cal.lastSync = now(); cal.count = extEvents[cal.id].length;
+    const hadError = !!cal.lastError; cal.lastError = null;
+    return hadError;
+  } catch (e) {
+    const changed = cal.lastError !== e.message;
+    cal.lastError = e.message;
+    return changed;
+  }
+}
+async function syncAll() {
+  if (!db?.calendars?.length) return;
+  let changed = false;
+  for (const c of db.calendars) changed = (await syncCalendar(c)) || changed;
+  if (changed) persist(); else { db.version++; broadcast({ type: 'sync', version: db.version }); }
+}
+setInterval(syncAll, 15 * 60 * 1000);
+
+app.post('/api/calendars', auth, async (req, res) => {
+  const url = clampStr(req.body.url, 1000).trim();
+  if (!/^(webcals?|https?):\/\//i.test(url)) return res.status(400).json({ error: 'Il link deve iniziare con webcal:// o https://' });
+  const cal = { id: uid(), url, name: clampStr(req.body.name, 40) || 'Calendario iPhone', color: clampStr(req.body.color, 9) || '#7ad3f0' };
+  try { extEvents[cal.id] = await fetchCalendar(cal); }
+  catch (e) { return res.status(400).json({ error: 'Calendario non leggibile: ' + e.message }); }
+  cal.lastSync = now(); cal.count = extEvents[cal.id].length; cal.lastError = null;
+  db.calendars.push(cal);
+  persist();
+  res.json(cal);
+});
+app.delete('/api/calendars/:id', auth, (req, res) => {
+  db.calendars = db.calendars.filter(c => c.id !== req.params.id);
+  delete extEvents[req.params.id];
+  persist();
+  res.json({ ok: true });
+});
+app.post('/api/calendars/sync', auth, async (req, res) => { await syncAll(); res.json({ ok: true }); });
+
+// feed .ics per il Calendario di iPhone (Impostazioni › Calendario › Account › Calendario sottoscritto)
+app.get('/api/calendar.ics', (req, res) => {
+  const userId = Object.keys(db.shortcutKeys || {}).find(u => db.shortcutKeys[u] === req.query.k);
+  if (!userId) return res.status(401).type('text').send('Chiave non valida');
+  res.set('Content-Type', 'text/calendar; charset=utf-8').send(buildIcs(db, userId));
+});
+
 // ---------------------------------------------------------------- bambina
 const babyCollections = { feeds: 'feeds', meds: 'meds', diapers: 'diapers' };
 app.post('/api/baby/:kind', auth, (req, res) => {
@@ -556,6 +606,7 @@ app.get(/^\/(?!api\/).*/, (req, res) => res.sendFile(path.join(pub, 'index.html'
   db = { ...emptyDb(), ...db, settings: { ...emptyDb().settings, ...(db.settings || {}) } };
   initVapid();
   await store.save(db);
+  syncAll().catch(() => {});
   app.listen(PORT, () => console.log(`Missioni in ascolto su :${PORT} (storage: ${store.kind})`));
   // Render (piano gratuito) spegne il servizio dopo 15 min senza traffico: un ping periodico
   // lo tiene sveglio, così promemoria e notifiche partono sempre.
