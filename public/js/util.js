@@ -55,7 +55,12 @@ export function setPath(obj, path, val) {
 }
 export const rid = () => Math.random().toString(36).slice(2, 10);
 export const isIOS = () => /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
-export const navUrl = p => isIOS() ? `https://maps.apple.com/?daddr=${p.lat},${p.lng}` : `https://www.google.com/maps/dir/?api=1&destination=${p.lat},${p.lng}`;
+export const NAV_APPS = {
+  apple: { label: 'Mappe (Apple)', url: p => `https://maps.apple.com/?daddr=${p.lat},${p.lng}&dirflg=d` },
+  google: { label: 'Google Maps', url: p => `https://www.google.com/maps/dir/?api=1&destination=${p.lat},${p.lng}&travelmode=driving` },
+  waze: { label: 'Waze', url: p => `https://waze.com/ul?ll=${p.lat},${p.lng}&navigate=yes` },
+};
+export const navUrl = (p, app) => (NAV_APPS[app] || (isIOS() ? NAV_APPS.apple : NAV_APPS.google)).url(p);
 export function urlB64ToUint8Array(b64) {
   const padding = '='.repeat((4 - b64.length % 4) % 4);
   const raw = atob((b64 + padding).replace(/-/g, '+').replace(/_/g, '/'));

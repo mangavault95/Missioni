@@ -3,7 +3,7 @@ import { buildStyle, POI_CATS } from './mapstyle.js';
 import { CATS, searchAddress, nearby, reverse } from './geo.js';
 import {
   $, esc, money, haversine, fmtDist, fmtTime, fmtDay, fmtWhen, dayKey, startOfDay, MESI, ago, until, dur,
-  toLocalInput, fromLocalInput, getPath, setPath, rid, isIOS, navUrl, urlB64ToUint8Array,
+  toLocalInput, fromLocalInput, getPath, setPath, rid, isIOS, navUrl, NAV_APPS, urlB64ToUint8Array,
 } from './util.js';
 import { sfx } from './sfx.js';
 
@@ -263,6 +263,7 @@ function missionCard(m, opts = {}) {
 function seg(path, options, current, after = '') {
   return `<div class="seg">${options.map(([v, l]) => `<button class="${String(current) === String(v) ? 'on' : ''}" data-act="seg" data-path="${path}" data-val="${esc(v)}" ${after ? `data-after="${after}"` : ''}>${l}</button>`).join('')}</div>`;
 }
+function openExt(url) { const a = document.createElement('a'); a.href = url; a.target = '_blank'; a.rel = 'noopener'; document.body.appendChild(a); a.click(); a.remove(); }
 function toggle(act, on, extra = '') { return `<button class="toggle ${on ? 'on' : ''}" data-act="${act}" ${extra}></button>`; }
 
 // ---------- place picker ----------
@@ -387,14 +388,14 @@ function viewMissionDetail() {
     <div class="objlist">${m.objectives.length ? m.objectives.map(o => `<div class="objitem">
       <button class="ck ${o.done ? 'on' : ''}" ${m.status === 'attiva' ? `data-act="toggleObj" data-id="${m.id}" data-oid="${o.id}"` : ''}>${o.done ? ICONS.check : ''}</button>
       <div class="t ${o.done ? 'done' : ''}">${esc(o.text || o.place?.label || 'Obiettivo')}${o.place ? `<small>${esc(o.place.label)}${rp ? ' · ' + fmtDist(haversine(rp, o.place)) : ''}</small>` : ''}</div>
-      ${o.place ? `<button class="go" data-act="flyTo" data-lat="${o.place.lat}" data-lng="${o.place.lng}" data-mid="${m.id}">${ICONS.pin}</button><a class="go" href="${navUrl(o.place)}" target="_blank" rel="noopener">${ICONS.nav}</a>` : ''}
+      ${o.place ? `<button class="go" data-act="flyTo" data-lat="${o.place.lat}" data-lng="${o.place.lng}" data-mid="${m.id}">${ICONS.pin}</button><button class="go" data-act="nav" data-lat="${o.place.lat}" data-lng="${o.place.lng}">${ICONS.nav}</button>` : ''}
     </div>`).join('') : '<div class="muted">Nessun obiettivo specifico.</div>'}</div>
     ${m.status !== 'attiva' && m.completedAt ? `<div class="note">${m.status === 'completata' ? 'Completata' : 'Chiusa'} ${fmtWhen(m.completedAt)}</div>` : ''}
     <div style="height:14px"></div>
     ${mineToDo ? `<button class="btn primary" data-act="complete" data-id="${m.id}">${ICONS.check} Missione compiuta</button>` : ''}
     <div class="btns">
       ${nextPlace ? `<button class="btn ghost" data-act="flyTo" data-lat="${nextPlace.lat}" data-lng="${nextPlace.lng}" data-mid="${m.id}">${ICONS.pin} Mappa</button>
-      <a class="btn ghost" href="${navUrl(nextPlace)}" target="_blank" rel="noopener">${ICONS.nav} Naviga</a>` : ''}
+      <button class="btn ghost" data-act="nav" data-lat="${nextPlace.lat}" data-lng="${nextPlace.lng}">${ICONS.nav} Naviga</button>` : ''}
     </div>
     <div class="btns">
       ${mineCreated && m.status === 'attiva' ? `<button class="btn ghost" data-act="editMission" data-id="${m.id}">${ICONS.edit} Modifica</button><button class="btn danger" data-act="cancelMission" data-id="${m.id}">Annulla</button>` : ''}
@@ -713,6 +714,10 @@ function viewProfile() {
     <div class="label">Raggio di avviso</div>
     ${seg('settings.radius', [[100, '100 m'], [150, '150 m'], [250, '250 m'], [500, '500 m']], S.settings.radius, 'saveRadius')}
 
+    <div class="h2">Navigatore</div>
+    <div class="note" style="margin-top:-4px;margin-bottom:8px">App usata quando tocchi "Naviga" (vale per questo telefono).</div>
+    <div class="seg">${[['ask', 'Chiedi'], ['apple', 'Mappe'], ['google', 'Google Maps'], ['waze', 'Waze']].map(([k, l]) => `<button class="${(localStorage.getItem('navApp') || 'ask') === k ? 'on' : ''}" data-act="setNavApp" data-app="${k}">${l}</button>`).join('')}</div>
+
     <div class="h2">Casa</div>
     ${placePicker('home', 'Cerca il tuo indirizzo')}
 
@@ -843,6 +848,13 @@ const SHEETS = {
       <div class="label">Posizione</div>
       ${placePicker('newplace')}
       <div style="height:14px"></div><button class="btn primary" data-act="savePlaceSheet">${ICONS.star} Salva luogo</button>`,
+  },
+  nav: {
+    title: () => 'Naviga con…',
+    body: () => `
+      ${Object.entries(NAV_APPS).map(([k, a]) => `<button class="btn ${k === 'apple' ? 'primary' : 'ghost'}" style="margin-top:8px" data-act="navGo" data-app="${k}">${ICONS.nav} ${a.label}</button>`).join('')}
+      <div class="switch"><div class="t">Ricorda la scelta<small>Si cambia in Profilo › Navigatore</small></div>${toggle('navRemember', ui.navRemember)}</div>
+      <div class="note">Google Maps e Waze si aprono nell'app se è installata, altrimenti nel browser.</div>`,
   },
   calendar: {
     title: () => 'Collega calendario',
@@ -1111,6 +1123,20 @@ const A = {
 
   // profilo
   async enablePush() { await enablePush(); renderPanel(true); },
+  nav(d) {
+    const p = { lat: Number(d.lat), lng: Number(d.lng) };
+    const app = localStorage.getItem('navApp');
+    if (NAV_APPS[app]) { openExt(navUrl(p, app)); return; }
+    ui.navRemember = ui.navRemember ?? true;
+    openSheet('nav', { p });
+  },
+  navGo(d) {
+    if (ui.navRemember) { localStorage.setItem('navApp', d.app); toast('NAVIGATORE SALVATO', NAV_APPS[d.app].label + ' · puoi cambiarlo in Profilo'); }
+    const p = ui.sheet.data.p; closeSheet();
+    openExt(navUrl(p, d.app));
+  },
+  navRemember() { ui.navRemember = !ui.navRemember; renderSheet(); },
+  setNavApp(d) { if (d.app === 'ask') localStorage.removeItem('navApp'); else localStorage.setItem('navApp', d.app); renderPanel(true); },
   toggleQa() { ui.qaOpen = !ui.qaOpen; renderPanel(true); },
   toggleQaHow() { ui.qaHow = !ui.qaHow; renderPanel(true); },
   async copyQuick(d) {
@@ -1410,7 +1436,7 @@ async function openPoiPopup(f) {
     <div class="btns" style="margin-top:6px">
       <button class="btn primary sm" data-act="poiMission">${ICONS.plus} Missione qui</button>
       ${saved ? '' : `<button class="btn ghost sm" style="background:#15162d" data-act="poiSave">${ICONS.star}</button>`}
-      <a class="btn ghost sm" style="background:#15162d" href="${navUrl(p)}" target="_blank" rel="noopener">${ICONS.nav}</a>
+      <button class="btn ghost sm" style="background:#15162d" data-act="nav" data-lat="${p.lat}" data-lng="${p.lng}">${ICONS.nav}</button>
     </div></div>`;
   poiPopup = new maplibregl.Popup({ closeButton: false, offset: [0, -16], maxWidth: '320px', anchor: 'bottom' }).setLngLat([p.lng, p.lat]).setHTML(html).addTo(map);
   map.easeTo({ center: [p.lng, p.lat], offset: [0, 110], duration: 400 });
@@ -1433,7 +1459,7 @@ function openPopup(mid, oid) {
   const html = `<div class="popcard">${missionCard(m, {})}
     <div class="btns" style="margin-top:6px">
       <button class="btn primary sm" data-act="popDetail" data-id="${m.id}">Dettagli</button>
-      <a class="btn ghost sm" style="background:#15162d" href="${navUrl(o.place)}" target="_blank" rel="noopener">${ICONS.nav} Naviga</a>
+      <button class="btn ghost sm" style="background:#15162d" data-act="nav" data-lat="${o.place.lat}" data-lng="${o.place.lng}">${ICONS.nav} Naviga</button>
       ${mine ? `<button class="btn green sm" data-act="complete" data-id="${m.id}">${ICONS.check}</button>` : ''}
     </div></div>`;
   popup = new maplibregl.Popup({ closeButton: false, offset: [0, -58], maxWidth: '320px', anchor: 'bottom' }).setLngLat([o.place.lng, o.place.lat]).setHTML(html).addTo(map);
