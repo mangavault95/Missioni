@@ -205,7 +205,7 @@ function renderTopbar() {
   const active = S.missions.filter(x => x.assignee === S.me && x.status === 'attiva').length;
   $('#topbar').innerHTML = `
     <div class="brand"><span class="av" style="background:${esc(m.color)}">${esc(m.initial)}</span></div>
-    <nav class="tabs">${TABS().map(([k, l]) => `<button class="tab ${ui.tab === k ? 'on' : ''}" data-act="tab" data-tab="${k}">${esc(l)}${k === 'missioni' && (unseen || active) ? `<span class="dot">${unseen || active}</span>` : ''}</button>`).join('')}</nav>
+    <nav class="tabs">${TABS().map(([k, l]) => `<button class="tab ${ui.tab === k ? 'on' : ''} ${k === 'missioni' && active ? 'todo' : ''}" data-act="tab" data-tab="${k}">${esc(l)}${k === 'missioni' && unseen ? '<span class="dot"></span>' : ''}</button>`).join('')}</nav>
     <div class="cash">${money(m.balance)}</div>`;
   $('#topbar .tab.on')?.scrollIntoView({ inline: 'center', block: 'nearest' });
 }
@@ -1477,15 +1477,9 @@ function renderMapUI() {
     return;
   }
   if (ui.tab !== 'mappa') { host.innerHTML = ''; return; }
-  const rp = refPos();
-  const act = S.missions.filter(m => m.status === 'attiva' && (m.assignee === S.me || m.createdBy === S.me))
-    .map(m => { const p = m.objectives.find(o => o.place && !o.done)?.place; return { m, d: p && rp ? haversine(rp, p) : Infinity }; })
-    .sort((a, b) => (b.m.assignee === S.me) - (a.m.assignee === S.me) || a.d - b.d).map(x => x.m);
   host.innerHTML = `
-    <button class="fab" style="bottom:calc(var(--safe-b) + ${act.length ? 200 : 90}px)" data-act="newMission">${ICONS.plus}</button>
-    <button class="fab sec" style="bottom:calc(var(--safe-b) + ${act.length ? 262 : 152}px);right:18px" data-act="locate">${ICONS.locate}</button>
-    <div class="mission-strip">${act.length ? act.map(m => missionCard(m, { click: 'stripCard' })).join('') :
-      `<div class="mcard" style="flex:0 0 min(84vw,340px)"><div class="sub">Nessuna missione attiva</div><h3>Tutto tranquillo</h3><p>Tocca + per assegnare una missione a ${esc(partner().name)}.</p></div>`}</div>`;
+    <button class="fab" style="bottom:calc(var(--safe-b) + 24px)" data-act="newMission">${ICONS.plus}</button>
+    <button class="fab sec" style="bottom:calc(var(--safe-b) + 86px);right:18px" data-act="locate">${ICONS.locate}</button>`;
 }
 
 function startMapPick(key) {
