@@ -601,8 +601,12 @@ function viewBaby() {
     <button class="btn ghost sm" style="width:100%;margin-top:6px" data-act="sheet" data-type="medtype">${ICONS.plus} Aggiungi / gestisci medicine</button>
     <div class="h2">Registro</div>
     ${babyLog()}
-    <div class="h2">Pulsanti rapidi iPhone</div>
-    ${quickSection()}`;
+    <button class="fold ${ui.qaOpen ? 'open' : ''}" data-act="toggleQa">
+      <span class="fold-ic">${ICONS.bell}</span>
+      <span class="fold-t"><b>Pulsanti rapidi iPhone</b><small>Widget, schermata di blocco, Siri</small></span>
+      <span class="fold-ch"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg></span>
+    </button>
+    ${ui.qaOpen ? `<div class="fold-body">${quickSection()}</div>` : ''}`;
 }
 function quickUrl(params) { return `${location.origin}/api/quick?k=${S.shortcutKey}&${new URLSearchParams(params)}`; }
 function quickSection() {
@@ -611,7 +615,7 @@ function quickSection() {
   const row = (title, sub, params, extra = '') => `<div class="card" style="margin-top:6px"><div style="display:flex;align-items:center;gap:10px">
       <div style="flex:1"><b class="kbd" style="font-size:17px;text-transform:uppercase">${title}</b><small class="muted" style="display:block;font-size:12px">${sub}</small></div>
       <button class="btn sm primary" data-act="copyQuick" data-p="${esc(JSON.stringify(params))}" data-name="${esc(title)}">Copia link</button></div>${extra}</div>`;
-  return `<div class="note" style="margin-top:-4px">Registra con un tocco <b>senza aprire l'app</b>: dal widget nella schermata Home, dai pulsanti della schermata di blocco, dal tasto Azione o chiedendo a Siri. Si prepara una volta sola con l'app <b>Comandi</b>.</div>
+  return `<div class="note" style="margin-top:0">Registra con un tocco <b>senza aprire l'app</b>: dal widget nella schermata Home, dai pulsanti della schermata di blocco, dal tasto Azione o chiedendo a Siri. Si prepara una volta sola con l'app <b>Comandi</b>.</div>
     <button class="btn ghost sm" style="width:100%;margin-top:10px" data-act="toggleQaHow">${ui.qaHow ? 'Nascondi istruzioni' : 'Come si configura'}</button>
     ${ui.qaHow ? `<div class="card" style="font-size:13px;line-height:1.55">
       <b class="kbd">1.</b> Tocca <b>Copia link</b> sul pulsante che vuoi qui sotto.<br>
@@ -1107,6 +1111,7 @@ const A = {
 
   // profilo
   async enablePush() { await enablePush(); renderPanel(true); },
+  toggleQa() { ui.qaOpen = !ui.qaOpen; renderPanel(true); },
   toggleQaHow() { ui.qaHow = !ui.qaHow; renderPanel(true); },
   async copyQuick(d) {
     const url = quickUrl(JSON.parse(d.p));

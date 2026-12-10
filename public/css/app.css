@@ -340,3 +340,16 @@ hr.sep { border: 0; border-top: 1px solid var(--line); margin: 18px 0; }
 
 /* i marker devono restare posizionati in assoluto da MapLibre */
 .maplibregl-marker { position: absolute !important; top: 0; left: 0; }
+
+/* sezione a scomparsa */
+.fold { width: 100%; display: flex; align-items: center; gap: 12px; margin-top: 22px; padding: 12px; background: var(--bg3); text-align: left; border-left: 3px solid var(--muted2); }
+.fold.open { border-left-color: var(--pink); }
+.fold-ic { width: 32px; height: 32px; display: grid; place-items: center; background: var(--field); color: var(--pink); flex: none; }
+.fold-ic svg { width: 17px; height: 17px; }
+.fold-t { flex: 1; }
+.fold-t b { display: block; font-family: var(--cond); font-weight: 800; font-size: 17px; text-transform: uppercase; letter-spacing: .02em; }
+.fold-t small { color: var(--muted); font-size: 12px; }
+.fold-ch { color: var(--muted); transition: transform .2s; }
+.fold-ch svg { width: 16px; height: 16px; }
+.fold.open .fold-ch { transform: rotate(180deg); }
+.fold-body { padding: 4px 0 0; }
