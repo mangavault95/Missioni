@@ -20,6 +20,26 @@ const C = {
 };
 
 
+// categorie dei punti di interesse (subclass OpenMapTiles) -> icona
+export const POI_CATS = {
+  spesa: ['supermarket', 'convenience', 'greengrocer', 'butcher', 'deli', 'grocery', 'cheese', 'seafood', 'frozen_food', 'beverages', 'organic'],
+  farmacia: ['pharmacy', 'chemist', 'doctors', 'clinic', 'hospital', 'dentist'],
+  tabacchi: ['tobacco', 'newsagent', 'kiosk', 'e-cigarette'],
+  posta: ['post_office', 'parcel_locker'],
+  vestiti: ['laundry', 'dry_cleaning'],
+  cibo: ['bakery', 'pastry', 'restaurant', 'fast_food', 'cafe', 'bar', 'ice_cream', 'pub'],
+  bimba: ['kindergarten', 'childcare', 'baby_goods', 'toys'],
+};
+const POI_NOISE = ['parking', 'bus_stop', 'gate', 'drinking_water', 'waste_basket', 'bicycle_parking', 'lift_gate', 'recycling', 'telephone',
+  'toilets', 'bench', 'atm', 'bollard', 'swimming_pool', 'garden', 'playground', 'pitch', 'park', 'tram_stop', 'parking_entrance', 'shelter', 'vending_machine', 'motorcycle_parking', 'charging_station'];
+const allCat = Object.values(POI_CATS).flat();
+const iconExpr = ['match', ['get', 'subclass'], ...Object.entries(POI_CATS).flatMap(([k, v]) => [v, 'poi-' + k]), 'poi-pin'];
+const poiText = {
+  'text-field': ['coalesce', ['get', 'name:it'], ['get', 'name']], 'text-font': ['Noto Sans Bold'], 'text-size': 11,
+  'text-anchor': 'top', 'text-offset': [0, 1.1], 'text-max-width': 8, 'text-optional': true,
+};
+const poiPaint = { 'text-color': '#3a2f63', 'text-halo-color': '#ffffff', 'text-halo-width': 1.6 };
+
 export function buildStyle() {
   return {
     version: 8,
@@ -88,9 +108,21 @@ export function buildStyle() {
         filter: ['has', 'name'],
         layout: { 'symbol-placement': 'line', 'text-field': ['coalesce', ['get', 'name:it'], ['get', 'name']], 'text-font': ['Noto Sans Italic'], 'text-size': 13, 'text-letter-spacing': 0.1 },
         paint: { 'text-color': '#2a3b7a', 'text-halo-color': 'rgba(255,255,255,.7)', 'text-halo-width': 1 } },
-      { id: 'street-name', type: 'symbol', source: 'omt', 'source-layer': 'transportation_name', minzoom: 15,
-        layout: { 'symbol-placement': 'line', 'text-field': ['coalesce', ['get', 'name:it'], ['get', 'name']], 'text-font': ['Noto Sans Regular'], 'text-size': ['interpolate', ['linear'], ['zoom'], 15, 10, 18, 13] },
-        paint: { 'text-color': '#4a4f80', 'text-halo-color': C.halo, 'text-halo-width': 1.5 } },
+      { id: 'street-name', type: 'symbol', source: 'omt', 'source-layer': 'transportation_name', minzoom: 13.5,
+        filter: ['any', ['>=', ['zoom'], 15], ['in', ['get', 'class'], ['literal', ['primary', 'secondary', 'tertiary', 'trunk']]]],
+        layout: { 'symbol-placement': 'line', 'text-field': ['coalesce', ['get', 'name:it'], ['get', 'name']], 'text-font': ['Noto Sans Regular'], 'text-size': ['interpolate', ['linear'], ['zoom'], 14, 10, 16, 12, 18, 14] },
+        paint: { 'text-color': '#3f4478', 'text-halo-color': C.halo, 'text-halo-width': 1.6 } },
+      { id: 'housenumber', type: 'symbol', source: 'omt', 'source-layer': 'housenumber', minzoom: 17.5,
+        layout: { 'text-field': ['get', 'housenumber'], 'text-font': ['Noto Sans Regular'], 'text-size': 10 },
+        paint: { 'text-color': '#6e74a8', 'text-halo-color': 'rgba(255,255,255,.6)', 'text-halo-width': 1 } },
+      { id: 'poi-other', type: 'symbol', source: 'omt', 'source-layer': 'poi', minzoom: 17,
+        filter: ['all', ['has', 'name'], ['!', ['in', ['get', 'subclass'], ['literal', [...allCat, ...POI_NOISE]]]]],
+        layout: { 'icon-image': 'poi-pin', 'icon-size': 0.8, 'icon-allow-overlap': false, ...poiText, 'text-size': 10 },
+        paint: { ...poiPaint, 'text-color': '#4f5585' } },
+      { id: 'poi-main', type: 'symbol', source: 'omt', 'source-layer': 'poi', minzoom: 15,
+        filter: ['all', ['has', 'name'], ['in', ['get', 'subclass'], ['literal', allCat]]],
+        layout: { 'icon-image': iconExpr, 'symbol-sort-key': ['get', 'rank'], ...poiText },
+        paint: poiPaint },
       { id: 'place-small', type: 'symbol', source: 'omt', 'source-layer': 'place', minzoom: 11,
         filter: ['in', ['get', 'class'], ['literal', ['suburb', 'quarter', 'neighbourhood', 'village', 'hamlet']]],
         layout: { 'text-field': ['coalesce', ['get', 'name:it'], ['get', 'name']], 'text-font': ['Noto Sans Bold'],

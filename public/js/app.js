@@ -1,5 +1,5 @@
 import { ICONS, MISSION_TYPES, PLACE_TYPES, icon } from './icons.js';
-import { buildStyle } from './mapstyle.js';
+import { buildStyle, POI_CATS } from './mapstyle.js';
 import { CATS, searchAddress, nearby, reverse } from './geo.js';
 import {
   $, esc, money, haversine, fmtDist, fmtTime, fmtDay, fmtWhen, dayKey, startOfDay, MESI, ago, until, dur,
@@ -872,7 +872,10 @@ const A = {
     await showLogin();
     $('#pinInput').value = s.pin;
   },
-  pickPlayer(d) { ui.login.userId = d.id; const pin = ui.login.pin; showLogin().then(() => { $('#pinInput').value = pin || ''; }); },
+  pickPlayer(d, el) {
+    ui.login.userId = d.id;
+    document.querySelectorAll('[data-act="pickPlayer"]').forEach(b => b.classList.toggle('on', b === el));
+  },
   async doLogin() {
     try {
       const r = await fetch('/api/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(ui.login) });
@@ -1120,6 +1123,24 @@ const A = {
     if (ui.pos) map.flyTo({ center: [ui.pos.lng, ui.pos.lat], zoom: 16 });
     else toast('RICERCA GPS…', 'Consenti l’accesso alla posizione');
   },
+  poiMission() {
+    const p = ui.poi; if (!p) return;
+    closePopup();
+    const type = MISSION_FOR[p.cat];
+    ui.draft = newDraft(); ui.editId = null; ui.pp = {};
+    const t = TEMPLATES.find(t => t.type === type);
+    if (t) Object.assign(ui.draft, { type: t.type, subtitle: t.subtitle, title: t.title, details: t.details || '', reward: t.reward, hearts: t.hearts, urgency: t.urgency || 'normale' });
+    else ui.draft.type = type;
+    ui.draft.objectives[0].text = t?.obj || '';
+    ui.draft.objectives[0].place = { lat: p.lat, lng: p.lng, label: p.label };
+    go('missioni', 'form');
+  },
+  poiSave() {
+    const p = ui.poi; if (!p) return;
+    closePopup();
+    const type = { spesa: 'spesa', farmacia: 'farmacia', tabacchi: 'tabacchi', posta: 'posta', vestiti: 'vestiti', cibo: 'cibo', bimba: 'bimba' }[p.cat] || 'pin';
+    openSheet('place', { name: p.name, type, place: { lat: p.lat, lng: p.lng, label: p.label } });
+  },
   stripCard(d) { const m = S.missions.find(x => x.id === d.id); const p = m.objectives.find(o => o.place && !o.done)?.place || m.objectives.find(o => o.place)?.place; if (p) { map.flyTo({ center: [p.lng, p.lat], zoom: 16 }); setTimeout(() => openPopup(m.id), 500); } else openMission(m.id); },
   popDetail(d) { closePopup(); openMission(d.id); },
 };
@@ -1171,7 +1192,8 @@ const markers = new Map();      // key -> {marker, hash}
 let popup = null;
 function mapCenter() { if (!map) return null; const c = map.getCenter(); return { lat: c.lat, lng: c.lng }; }
 
-function initMap() {
+async function initMap() {
+  await loadPoiImages();
   const h = S.settings.home;
   map = new maplibregl.Map({
     container: 'map', style: buildStyle(),
@@ -1180,9 +1202,19 @@ function initMap() {
   });
   map.touchZoomRotate.disableRotation();
   window.__map = map;
+  syncMarkers();
+  map.on('styleimagemissing', e => addPoiImage(e.id));
+  const POI_LAYERS = ['poi-main', 'poi-other'];
+  const poiAt = pt => map.queryRenderedFeatures([[pt.x - 14, pt.y - 14], [pt.x + 14, pt.y + 14]], { layers: POI_LAYERS })[0];
   map.on('click', e => {
-    if (ui.mapPick) { map.easeTo({ center: e.lngLat }); return; }
+    const f = poiAt(e.point);
+    if (ui.mapPick) {
+      if (f) pickPoi(f); else map.easeTo({ center: e.lngLat });
+      return;
+    }
+    if (f) openPoiPopup(f);
   });
+  map.on('mousemove', e => { map.getCanvas().style.cursor = poiAt(e.point) ? 'pointer' : ''; });
   map.on('error', e => console.warn('map', e?.error?.message));
 }
 
@@ -1246,6 +1278,73 @@ function syncMarkers() {
   for (const [k, v] of markers) if (!v.keep) { v.marker.remove(); markers.delete(k); }
 }
 
+// ---------- punti di interesse della mappa (negozi, farmacie…) ----------
+// le icone vengono preparate prima di creare la mappa e aggiunte in modo sincrono
+const poiImgs = {};
+function loadPoiImages() {
+  const make = (name, iconName, small) => new Promise(res => {
+    const inner = icon(iconName).replace('<svg ', '<svg x="11" y="11" width="18" height="18" ').replace(/currentColor/g, '#f27ebd');
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40" viewBox="0 0 40 40"><circle cx="20" cy="20" r="${small ? 14 : 17}" fill="#15162d" stroke="#ffffff" stroke-width="2.5"/>${small ? '<circle cx="20" cy="20" r="4.5" fill="#f27ebd"/>' : inner}</svg>`;
+    const img = new Image(40, 40);
+    img.onload = () => { poiImgs[name] = img; res(); };
+    img.onerror = res;
+    img.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg);
+  });
+  return Promise.all([...Object.keys(POI_CATS).map(k => make('poi-' + k, k)), make('poi-pin', 'pin', true)]);
+}
+function addPoiImage(id) { if (poiImgs[id] && !map.hasImage(id)) map.addImage(id, poiImgs[id], { pixelRatio: 2 }); }
+const POI_LABEL = { spesa: 'Alimentari', farmacia: 'Salute', tabacchi: 'Tabacchi', posta: 'Posta', vestiti: 'Lavanderia', cibo: 'Cibo', bimba: 'Bimbi', pin: 'Luogo' };
+const POI_SUB = { supermarket: 'Supermercato', convenience: 'Minimarket', greengrocer: 'Fruttivendolo', butcher: 'Macelleria', bakery: 'Panificio', pastry: 'Pasticceria',
+  pharmacy: 'Farmacia', chemist: 'Drogheria', doctors: 'Medico', clinic: 'Clinica', hospital: 'Ospedale', dentist: 'Dentista', tobacco: 'Tabaccheria', newsagent: 'Edicola',
+  post_office: 'Ufficio postale', parcel_locker: 'Locker pacchi', laundry: 'Lavanderia', dry_cleaning: 'Tintoria', restaurant: 'Ristorante', fast_food: 'Fast food', cafe: 'Caffè',
+  bar: 'Bar', ice_cream: 'Gelateria', kindergarten: 'Asilo', childcare: 'Nido', baby_goods: 'Articoli per bambini', toys: 'Giocattoli' };
+const MISSION_FOR = { spesa: 'spesa', farmacia: 'farmacia', tabacchi: 'pacco', posta: 'posta', vestiti: 'vestiti', cibo: 'cibo', bimba: 'bimba', pin: 'cuore' };
+function poiInfo(f) {
+  const sub = f.properties.subclass;
+  const cat = Object.keys(POI_CATS).find(k => POI_CATS[k].includes(sub)) || 'pin';
+  const [lng, lat] = f.geometry.coordinates;
+  return { lat, lng, name: f.properties['name:it'] || f.properties.name, cat, kind: POI_SUB[sub] || POI_LABEL[cat] };
+}
+async function poiLabel(p) {
+  const street = await reverse(p);
+  if (!street || /^\d/.test(street)) return p.name;
+  if (street.startsWith(p.name)) return street.split(', ').slice(0, 2).join(', ');
+  return `${p.name}, ${street.split(',')[0]}`;
+}
+async function pickPoi(f) {
+  const p = poiInfo(f);
+  const key = ui.mapPick;
+  endMapPick();
+  setPickPlace(key, { lat: p.lat, lng: p.lng, label: p.name });
+  const label = await poiLabel(p);
+  if (getPickPlace(key)?.lat === p.lat) setPickPlace(key, { lat: p.lat, lng: p.lng, label });
+}
+let poiPopup = null;
+async function openPoiPopup(f) {
+  const p = poiInfo(f);
+  closePopup(); poiPopup?.remove();
+  ui.poi = { ...p, label: p.name };
+  const saved = S.places.some(x => haversine(x, p) < 25);
+  const html = `<div class="popcard"><div class="mcard">
+      <div class="sub">${esc(p.kind)}</div>
+      <div class="hd"><span class="av" style="background:#15162d;color:var(--pink);border:1px solid var(--pink)">${icon(p.cat)}</span><h3>${esc(p.name)}</h3></div>
+      <div class="ft">${ICONS.pin}<span class="grow" id="poiAddr">…</span>${refPos() ? `<b>${fmtDist(haversine(refPos(), p))}</b>` : ''}</div>
+    </div>
+    <div class="btns" style="margin-top:6px">
+      <button class="btn primary sm" data-act="poiMission">${ICONS.plus} Missione qui</button>
+      ${saved ? '' : `<button class="btn ghost sm" style="background:#15162d" data-act="poiSave">${ICONS.star}</button>`}
+      <a class="btn ghost sm" style="background:#15162d" href="${navUrl(p)}" target="_blank" rel="noopener">${ICONS.nav}</a>
+    </div></div>`;
+  poiPopup = new maplibregl.Popup({ closeButton: false, offset: [0, -16], maxWidth: '320px', anchor: 'bottom' }).setLngLat([p.lng, p.lat]).setHTML(html).addTo(map);
+  map.easeTo({ center: [p.lng, p.lat], offset: [0, 110], duration: 400 });
+  const label = await poiLabel(p);
+  if (ui.poi?.lat === p.lat) {
+    ui.poi.label = label;
+    const el = document.getElementById('poiAddr');
+    if (el) el.textContent = label.slice(p.name.length + 2) || p.kind;
+  }
+}
+
 function openPopup(mid, oid) {
   const m = S.missions.find(x => x.id === mid);
   if (!m) return;
@@ -1261,15 +1360,16 @@ function openPopup(mid, oid) {
       ${mine ? `<button class="btn green sm" data-act="complete" data-id="${m.id}">${ICONS.check}</button>` : ''}
     </div></div>`;
   popup = new maplibregl.Popup({ closeButton: false, offset: [0, -58], maxWidth: '320px', anchor: 'bottom' }).setLngLat([o.place.lng, o.place.lat]).setHTML(html).addTo(map);
+  map.easeTo({ center: [o.place.lng, o.place.lat], offset: [0, 150], duration: 400 });
   ui.selMarker = m.id; syncMarkers();
   popup.on('close', () => { if (ui.selMarker === m.id) { ui.selMarker = null; syncMarkers(); } });
 }
-function closePopup() { popup?.remove(); popup = null; }
+function closePopup() { popup?.remove(); popup = null; poiPopup?.remove(); poiPopup = null; }
 
 function renderMapUI() {
   const host = $('#mapui');
   if (ui.mapPick) {
-    host.innerHTML = `<div class="pickbar">Sposta la mappa sul punto <button class="btn sm primary" data-act="pickConfirm">Conferma</button><button class="btn sm ghost" data-act="pickCancel">${ICONS.close}</button></div>
+    host.innerHTML = `<div class="pickbar">Tocca un negozio o sposta la mappa <button class="btn sm primary" data-act="pickConfirm">Conferma</button><button class="btn sm ghost" data-act="pickCancel">${ICONS.close}</button></div>
       <svg class="crosshair" viewBox="0 0 44 44"><circle cx="22" cy="22" r="9" fill="none" stroke="currentColor" stroke-width="3"/><path d="M22 2v10M22 32v10M2 22h10M32 22h10" stroke="#15162d" stroke-width="3"/></svg>`;
     return;
   }
@@ -1311,7 +1411,7 @@ function startGeo() {
   let first = !ui.pos;
   watchId = navigator.geolocation.watchPosition(p => {
     ui.pos = { lat: p.coords.latitude, lng: p.coords.longitude, acc: p.coords.accuracy };
-    if (first && !S.settings.home) { map.jumpTo({ center: [ui.pos.lng, ui.pos.lat], zoom: 15 }); }
+    if (first && !S.settings.home && map) { map.jumpTo({ center: [ui.pos.lng, ui.pos.lat], zoom: 15 }); }
     first = false;
     syncMarkers();
     checkProximity();

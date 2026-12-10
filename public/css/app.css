@@ -101,7 +101,7 @@ svg { width: 1em; height: 1em; display: block; }
 .btn.danger { border-color: #7a2c44; color: #ff8fa3; }
 .btn.green { background: #1f8a4e; border-color: #1f8a4e; }
 .btn:disabled { opacity: .4; }
-.btn.sm { height: 34px; font-size: 14px; width: auto; padding: 0 12px; }
+.btn.sm { white-space: nowrap; height: 34px; font-size: 14px; width: auto; padding: 0 12px; }
 .btns { display: flex; gap: 8px; margin-top: 10px; }
 .btns > * { flex: 1; }
 .stick { position: sticky; bottom: calc(-110px - var(--safe-b)); padding-top: 10px; padding-bottom: 12px; background: linear-gradient(180deg, transparent, rgba(27,28,59,.98) 30%); }
