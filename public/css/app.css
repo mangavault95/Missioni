@@ -296,7 +296,7 @@ svg { width: 1em; height: 1em; display: block; }
 #toasts { position: fixed; z-index: 80; top: calc(var(--top) + 10px); left: 50%; transform: translateX(-50%); width: min(94vw, 400px); display: flex; flex-direction: column; gap: 8px; pointer-events: none; }
 .toast { background: #1d1f40; border-left: 4px solid var(--pink); padding: 10px 12px; box-shadow: 0 10px 30px rgba(0,0,0,.5); animation: tin .35s cubic-bezier(.2,.8,.2,1); pointer-events: auto; }
 .toast .tt { font-family: var(--cond); font-weight: 800; font-size: 18px; text-transform: uppercase; line-height: 1.05; }
-.toast .tb { font-size: 13px; color: #dcdef5; margin-top: 2px; }
+.toast .tb { font-size: 13px; color: #dcdef5; margin-top: 2px; white-space: pre-line; }
 .toast.err { border-left-color: var(--red); }
 .toast.out { animation: tout .3s forwards; }
 @keyframes tin { from { transform: translateY(-20px); opacity: 0; } }

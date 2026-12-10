@@ -553,25 +553,102 @@ app.get('/api/calendar.ics', (req, res) => {
 
 // ---------------------------------------------------------------- bambina
 const babyCollections = { feeds: 'feeds', meds: 'meds', diapers: 'diapers' };
-app.post('/api/baby/:kind', auth, (req, res) => {
-  const col = babyCollections[req.params.kind];
-  if (!col) return res.status(404).end();
-  const b = req.body || {};
-  const item = { id: uid(), ts: Number(b.ts) || now(), by: req.userId, notes: clampStr(b.notes, 200) };
+function addBaby(col, b, user) {
+  const item = { id: uid(), ts: Number(b.ts) || now(), by: user.id, notes: clampStr(b.notes, 200) };
   if (col === 'feeds') Object.assign(item, { kind: clampStr(b.kind, 20) || 'biberon', amount: Number(b.amount) || 0, unit: clampStr(b.unit, 8) || 'ml', side: clampStr(b.side, 10), minutes: Number(b.minutes) || 0, food: clampStr(b.food, 60) });
   if (col === 'meds') Object.assign(item, { medId: clampStr(b.medId, 30), name: clampStr(b.name, 40), dose: clampStr(b.dose, 20), unit: clampStr(b.unit, 12) });
   if (col === 'diapers') Object.assign(item, { kind: clampStr(b.kind, 20) || 'pipì' });
   db[col].unshift(item);
+  db[col].sort((a, b) => b.ts - a.ts);
   db[col] = db[col].slice(0, 2000);
   persist();
-  res.json(item);
-  const to = other(req.userId);
+  const to = other(user.id);
   const n = db.settings.babyName;
   const msg = col === 'feeds' ? `${n} ha mangiato${item.amount ? ` ${item.amount} ${item.unit}` : ''} (${item.kind})`
     : col === 'meds' ? `${n}: dato ${item.name}${item.dose ? ` ${item.dose} ${item.unit}` : ''}`
     : `${n}: cambio pannolino (${item.kind})`;
-  push(to.id, { kind: 'baby', tag: 'baby-' + col, title: 'AGGIORNAMENTO · ' + n.toUpperCase(), body: `${msg} — registrato da ${req.user.name}`, silent: true });
+  push(to.id, { kind: 'baby', tag: 'baby-' + col, title: 'AGGIORNAMENTO · ' + n.toUpperCase(), body: `${msg} — registrato da ${user.name}`, silent: true });
+  return item;
+}
+app.post('/api/baby/:kind', auth, (req, res) => {
+  const col = babyCollections[req.params.kind];
+  if (!col) return res.status(404).end();
+  res.json(addBaby(col, req.body || {}, req.user));
 });
+
+// ---------------------------------------------------------------- azioni rapide (Comandi iPhone, widget, Siri)
+// /api/quick?k=CHIAVE&a=latte&ml=120 | a=seno&lato=sx | a=pappa | a=med&med=<id o nome>[&dose=2,5] | a=pannolino&tipo=cacca | a=stato
+const TZ = process.env.TZ || 'Europe/Rome';
+const hhmm = ts => new Date(ts).toLocaleTimeString('it-IT', { hour: '2-digit', minute: '2-digit', timeZone: TZ });
+function agoTxt(ts) {
+  const m = Math.round((now() - ts) / 60000);
+  if (m < 1) return 'adesso';
+  if (m < 60) return `${m} min fa`;
+  const h = Math.floor(m / 60), r = m % 60;
+  return h < 24 ? `${h} h${r ? ` ${r} min` : ''} fa` : `${Math.floor(h / 24)} g fa`;
+}
+function todayStart() {
+  const d = new Date(new Date().toLocaleString('en-US', { timeZone: TZ }));
+  return now() - ((d.getHours() * 60 + d.getMinutes()) * 60 + d.getSeconds()) * 1000;
+}
+function medStatus(mt) {
+  const last = db.meds.find(x => x.medId === mt.id || (!x.medId && x.name === mt.name));
+  if (!last) return `${mt.name}: mai data`;
+  const next = mt.intervalH ? last.ts + mt.intervalH * 3600000 : null;
+  return `${mt.name}: ${hhmm(last.ts)} (${agoTxt(last.ts)})` + (next && next > now() ? ` · prossima dalle ${hhmm(next)}` : next ? ' · si può dare' : '');
+}
+function babyStatus() {
+  const n = db.settings.babyName, f = db.feeds[0], d = db.diapers[0];
+  const t0 = todayStart(), today = db.feeds.filter(x => x.ts >= t0);
+  const ml = today.reduce((s, x) => s + (x.unit === 'ml' ? x.amount : 0), 0);
+  return [
+    `${n} · ultimo pasto: ${f ? `${hhmm(f.ts)} (${agoTxt(f.ts)})${f.amount ? `, ${f.amount} ${f.unit}` : ''}` : 'nessuno'}`,
+    `Oggi: ${today.length} ${today.length === 1 ? "pasto" : "pasti"}${ml ? `, ${ml} ml` : ''}`,
+    ...db.medTypes.map(medStatus),
+    d ? `Pannolino: ${agoTxt(d.ts)} (${d.kind})` : '',
+  ].filter(Boolean).join('\n');
+}
+app.all('/api/quick', (req, res) => {
+  const q = { ...req.query, ...(typeof req.body === 'object' ? req.body : {}) };
+  const userId = Object.keys(db.shortcutKeys || {}).find(u => db.shortcutKeys[u] === q.k);
+  const user = userId && userById(userId);
+  if (!user) return res.status(401).type('text').send('Chiave non valida: copia di nuovo il link dall’app');
+  const a = String(q.a || '').toLowerCase();
+  const say = t => res.type('text').send(t);
+  if (a === 'stato') return say(babyStatus());
+  const map = { latte: 'feeds', biberon: 'feeds', seno: 'feeds', pappa: 'feeds', med: 'meds', medicina: 'meds', pannolino: 'diapers' };
+  const col = map[a];
+  if (!col) return res.status(400).type('text').send('Azione sconosciuta');
+  // protezione dal doppio tocco: stessa azione entro 2 minuti
+  const recent = db[col].find(x => x.by === user.id && now() - x.ts < 120000 && x.ts <= now());
+  const sameKind = recent && (col !== 'meds' || recent.medId === String(q.med) || recent.name.toLowerCase() === String(q.med || '').toLowerCase());
+  if (sameKind && !q.ancora) return say(`Già registrato ${agoTxt(recent.ts)}: non l'ho aggiunto di nuovo.`);
+  const n = db.settings.babyName;
+  if (col === 'feeds') {
+    const kind = a === 'seno' ? 'seno' : a === 'pappa' ? 'pappa' : 'biberon';
+    const amount = Number(String(q.ml || q.g || q.quantita || '').replace(',', '.')) || 0;
+    const it = addBaby('feeds', { kind, amount, unit: kind === 'pappa' ? 'g' : 'ml', side: q.lato || '', minutes: Number(q.min) || 0, food: q.cibo || '' }, user);
+    const t0 = todayStart(), today = db.feeds.filter(x => x.ts >= t0);
+    const ml = today.reduce((s, x) => s + (x.unit === 'ml' ? x.amount : 0), 0);
+    return say(`✓ ${n}: ${kind}${it.amount ? ` ${it.amount} ${it.unit}` : ''}${it.side ? ` (${it.side})` : ''} alle ${hhmm(it.ts)}\nOggi: ${today.length} ${today.length === 1 ? "pasto" : "pasti"}${ml ? `, ${ml} ml` : ''}`);
+  }
+  if (col === 'meds') {
+    const key = String(q.med || '').toLowerCase();
+    const mt = db.medTypes.find(m => m.id === q.med || m.name.toLowerCase() === key) || db.medTypes.find(m => key && m.name.toLowerCase().startsWith(key));
+    if (!mt && !q.med) return res.status(400).type('text').send('Manca la medicina');
+    const name = mt ? mt.name : String(q.med);
+    const last = db.meds.find(x => (mt && x.medId === mt.id) || x.name.toLowerCase() === name.toLowerCase());
+    const early = mt && mt.intervalH && last && now() - last.ts < mt.intervalH * 3600000;
+    const it = addBaby('meds', { medId: mt?.id || '', name, dose: q.dose || mt?.dose || '', unit: q.unita || mt?.unit || '' }, user);
+    return say(`✓ ${n}: ${name}${it.dose ? ` ${it.dose} ${it.unit}` : ''} alle ${hhmm(it.ts)}` +
+      (early ? `\n⚠ ATTENZIONE: la dose precedente era ${agoTxt(last.ts)}, l'intervallo indicato è ${mt.intervalH} h` :
+        mt?.intervalH ? `\nProssima dose dalle ${hhmm(it.ts + mt.intervalH * 3600000)}` : ''));
+  }
+  const kind = ['pipì', 'pipi', 'cacca', 'entrambi'].includes(String(q.tipo).toLowerCase()) ? String(q.tipo).toLowerCase().replace('pipi', 'pipì') : 'pipì';
+  const it = addBaby('diapers', { kind }, user);
+  return say(`✓ ${n}: pannolino (${it.kind}) alle ${hhmm(it.ts)}`);
+});
+
 app.delete('/api/baby/:kind/:id', auth, (req, res) => {
   const col = babyCollections[req.params.kind];
   if (!col) return res.status(404).end();

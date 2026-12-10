@@ -588,7 +588,7 @@ function viewBaby() {
     <div class="tiles">
       <div class="tile ${feedCls}"><div class="k">Ultimo pasto</div><div class="v">${lastFeed ? ago(lastFeed.ts) : '—'}</div>
         <div class="s">${lastFeed ? `${fmtTime(lastFeed.ts)} · ${feedDesc(lastFeed)}` : 'Nessun pasto registrato'}</div></div>
-      <div class="tile"><div class="k">Oggi</div><div class="v">${today.length} pasti</div><div class="s">${todayMl ? `${todayMl} ml in totale` : '&nbsp;'}</div></div>
+      <div class="tile"><div class="k">Oggi</div><div class="v">${today.length} ${today.length === 1 ? "pasto" : "pasti"}</div><div class="s">${todayMl ? `${todayMl} ml in totale` : '&nbsp;'}</div></div>
       <div class="tile wide"><div class="k">Ultimo pannolino</div><div class="v" style="font-size:22px">${lastDiaper ? `${ago(lastDiaper.ts)} · ${esc(lastDiaper.kind)}` : '—'}</div></div>
     </div>
     <div class="quick">
@@ -600,7 +600,37 @@ function viewBaby() {
     ${medRows || '<div class="muted">Nessuna medicina configurata.</div>'}
     <button class="btn ghost sm" style="width:100%;margin-top:6px" data-act="sheet" data-type="medtype">${ICONS.plus} Aggiungi / gestisci medicine</button>
     <div class="h2">Registro</div>
-    ${babyLog()}`;
+    ${babyLog()}
+    <div class="h2">Pulsanti rapidi iPhone</div>
+    ${quickSection()}`;
+}
+function quickUrl(params) { return `${location.origin}/api/quick?k=${S.shortcutKey}&${new URLSearchParams(params)}`; }
+function quickSection() {
+  const q = ui.qa = ui.qa || { ml: S.feeds.find(f => f.kind === 'biberon' && f.amount)?.amount || 120, lato: 'sx', tipo: 'pipì' };
+  const n = S.settings.babyName;
+  const row = (title, sub, params, extra = '') => `<div class="card" style="margin-top:6px"><div style="display:flex;align-items:center;gap:10px">
+      <div style="flex:1"><b class="kbd" style="font-size:17px;text-transform:uppercase">${title}</b><small class="muted" style="display:block;font-size:12px">${sub}</small></div>
+      <button class="btn sm primary" data-act="copyQuick" data-p="${esc(JSON.stringify(params))}" data-name="${esc(title)}">Copia link</button></div>${extra}</div>`;
+  return `<div class="note" style="margin-top:-4px">Registra con un tocco <b>senza aprire l'app</b>: dal widget nella schermata Home, dai pulsanti della schermata di blocco, dal tasto Azione o chiedendo a Siri. Si prepara una volta sola con l'app <b>Comandi</b>.</div>
+    <button class="btn ghost sm" style="width:100%;margin-top:10px" data-act="toggleQaHow">${ui.qaHow ? 'Nascondi istruzioni' : 'Come si configura'}</button>
+    ${ui.qaHow ? `<div class="card" style="font-size:13px;line-height:1.55">
+      <b class="kbd">1.</b> Tocca <b>Copia link</b> sul pulsante che vuoi qui sotto.<br>
+      <b class="kbd">2.</b> Apri <b>Comandi</b> › <b>+</b> › <b>Aggiungi azione</b> › cerca <b>Ottieni contenuto dell'URL</b> › tocca "URL" e <b>incolla</b>.<br>
+      <b class="kbd">3.</b> Aggiungi l'azione <b>Mostra notifica</b> (lascia "Contenuto dell'URL"): ti confermerà cosa è stato registrato. Per "Stato" puoi usare anche <b>Pronuncia testo</b>, così Siri te lo legge.<br>
+      <b class="kbd">4.</b> In alto tocca il nome e rinominalo (es. <i>Latte 120</i>), scegli icona e colore. Fine.<br>
+      <b class="kbd">Dove metterlo:</b><br>
+      • <b>Widget Home</b>: tieni premuto sulla Home › <b>Modifica</b> › <b>Aggiungi widget</b> › <b>Comandi</b> (fino a 8 pulsanti).<br>
+      • <b>Schermata di blocco</b> (iOS 18): tieni premuto sul blocco › <b>Personalizza</b> › tocca i pulsanti in basso › <b>Comandi</b>.<br>
+      • <b>Centro di Controllo</b> (iOS 18): <b>+</b> › <b>Aggiungi controllo</b> › <b>Comandi</b>.<br>
+      • <b>Siri</b>: "Ehi Siri, Latte 120".<br>
+      • <b>Tocca il retro</b>: Impostazioni › Accessibilità › Tocco › Tocca il retro.<br>
+      <span class="muted">Ogni registrazione avvisa anche l'altro genitore. Un secondo tocco entro 2 minuti viene ignorato, per evitare doppioni.</span></div>` : ''}
+    ${row('Latte ' + q.ml + ' ml', 'Biberon', { a: 'latte', ml: q.ml }, `<div style="height:8px"></div>${seg('qa.ml', [60, 90, 120, 150, 180, 210].map(v => [v, v]), q.ml)}`)}
+    ${row('Seno ' + (q.lato === 'sx' ? 'sinistro' : q.lato === 'dx' ? 'destro' : 'entrambi'), 'Allattamento', { a: 'seno', lato: q.lato }, `<div style="height:8px"></div>${seg('qa.lato', [['sx', 'Sx'], ['dx', 'Dx'], ['entrambi', 'Entrambi']], q.lato)}`)}
+    ${S.medTypes.map(mt => row(esc(mt.name), `${mt.dose ? `${esc(mt.dose)} ${esc(mt.unit)} · ` : ''}${mt.intervalH ? `avvisa se prima di ${mt.intervalH} h` : 'medicina'}`, { a: 'med', med: mt.id })).join('')}
+    ${row('Pannolino ' + q.tipo, 'Cambio', { a: 'pannolino', tipo: q.tipo }, `<div style="height:8px"></div>${seg('qa.tipo', [['pipì', 'Pipì'], ['cacca', 'Cacca'], ['entrambi', 'Entrambi']], q.tipo)}`)}
+    ${row('Stato ' + esc(n), 'Ultimo pasto, medicine, pannolino', { a: 'stato' })}
+    <div style="height:6px"></div><button class="btn ghost sm" style="width:100%" data-act="testQuick">Prova "Stato ${esc(n)}"</button>`;
 }
 function feedDesc(f) {
   if (f.kind === 'seno') return `seno${f.side ? ' ' + f.side : ''}${f.minutes ? ` · ${f.minutes} min` : ''}`;
@@ -1077,6 +1107,13 @@ const A = {
 
   // profilo
   async enablePush() { await enablePush(); renderPanel(true); },
+  toggleQaHow() { ui.qaHow = !ui.qaHow; renderPanel(true); },
+  async copyQuick(d) {
+    const url = quickUrl(JSON.parse(d.p));
+    try { await navigator.clipboard.writeText(url); toast('LINK COPIATO', `${d.name}: incollalo in Comandi`); }
+    catch { prompt('Copia questo link:', url); }
+  },
+  async testQuick() { const t = await fetch(quickUrl({ a: 'stato' })).then(r => r.text()); toast('STATO', t, '', 8000); },
   toggleHowto() { ui.howto = !ui.howto; renderPanel(true); },
   async copyArrive(d) {
     const url = arriveUrl(d.id);
