@@ -1,0 +1,513 @@
+// Server "Missioni" — API REST + Server-Sent Events + Web Push
+const express = require('express');
+const crypto = require('crypto');
+const path = require('path');
+const webpush = require('web-push');
+const { createStore } = require('./store');
+
+const PORT = process.env.PORT || 3000;
+const store = createStore();
+const app = express();
+app.use(express.json({ limit: '1mb' }));
+
+// ---------------------------------------------------------------- stato
+let db = null;
+const uid = () => crypto.randomBytes(8).toString('hex');
+const now = () => Date.now();
+
+function emptyDb() {
+  return {
+    version: 1,
+    setup: false,
+    pinHash: null,
+    tokens: {},           // token -> userId
+    vapid: null,
+    pushSubs: {},         // userId -> [subscription]
+    settings: {
+      household: 'Famiglia',
+      babyName: 'Bambina',
+      currency: '$',
+      radius: 150,        // metri per la notifica di prossimità
+      home: null,         // {lat,lng,label}
+    },
+    users: [],            // {id,name,initial,color,balance,bio}
+    missions: [],
+    places: [],
+    transactions: [],
+    events: [],
+    feeds: [],
+    meds: [],
+    medTypes: [],
+    diapers: [],
+    rewards: [],
+    locations: {},        // userId -> {lat,lng,ts}
+  };
+}
+
+let saveTimer = null;
+function persist() {
+  db.version++;
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(() => store.save(db).catch(e => console.error('save error', e)), 150);
+  broadcast({ type: 'sync', version: db.version });
+}
+
+const hashPin = pin => crypto.createHash('sha256').update('missioni:' + String(pin)).digest('hex');
+
+// ---------------------------------------------------------------- SSE
+const clients = new Set(); // {res,userId}
+function broadcast(msg, onlyUser) {
+  const data = `data: ${JSON.stringify(msg)}\n\n`;
+  for (const c of clients) if (!onlyUser || c.userId === onlyUser) c.res.write(data);
+}
+setInterval(() => { for (const c of clients) c.res.write(': ping\n\n'); }, 25000);
+
+// ---------------------------------------------------------------- push
+function initVapid() {
+  if (!db.vapid) db.vapid = webpush.generateVAPIDKeys();
+  webpush.setVapidDetails(
+    process.env.VAPID_SUBJECT || 'mailto:missioni@example.com',
+    db.vapid.publicKey, db.vapid.privateKey
+  );
+}
+async function push(userId, payload) {
+  // evento live (banner in app) + notifica push (app chiusa)
+  broadcast({ type: 'notify', ...payload }, userId);
+  const subs = db.pushSubs[userId] || [];
+  const alive = [];
+  for (const s of subs) {
+    try { await webpush.sendNotification(s, JSON.stringify(payload)); alive.push(s); }
+    catch (e) { if (e.statusCode !== 404 && e.statusCode !== 410) alive.push(s); }
+  }
+  if (alive.length !== subs.length) { db.pushSubs[userId] = alive; persist(); }
+}
+
+// ---------------------------------------------------------------- helpers
+const userById = id => db.users.find(u => u.id === id);
+const other = id => db.users.find(u => u.id !== id);
+const money = n => '$' + Math.round(n).toLocaleString('it-IT');
+
+function auth(req, res, next) {
+  const t = (req.headers.authorization || '').replace('Bearer ', '') || req.query.token;
+  const userId = db.tokens[t];
+  if (!userId || !userById(userId)) return res.status(401).json({ error: 'non autorizzato' });
+  req.userId = userId;
+  req.user = userById(userId);
+  next();
+}
+
+function publicState(userId) {
+  const { pinHash, tokens, vapid, pushSubs, ...rest } = db;
+  return { ...rest, me: userId, pushKey: db.vapid.publicKey, hasPush: (pushSubs[userId] || []).length > 0 };
+}
+
+function tx(userId, amount, label, ref) {
+  const u = userById(userId);
+  u.balance = Math.round((u.balance || 0) + amount);
+  db.transactions.unshift({ id: uid(), userId, amount, label, ref, ts: now() });
+  db.transactions = db.transactions.slice(0, 500);
+}
+
+const clampStr = (s, n = 200) => (s == null ? '' : String(s)).slice(0, n);
+function cleanPlace(p) {
+  if (!p || typeof p.lat !== 'number' || typeof p.lng !== 'number') return null;
+  return { lat: p.lat, lng: p.lng, label: clampStr(p.label, 120) };
+}
+function cleanObjectives(list) {
+  return (Array.isArray(list) ? list : []).slice(0, 10)
+    .map(o => ({ id: o.id || uid(), text: clampStr(o.text, 160), place: cleanPlace(o.place), done: !!o.done, doneAt: o.doneAt || null }))
+    .filter(o => o.text || o.place);
+}
+
+// ---------------------------------------------------------------- setup / login
+app.get('/api/status', (req, res) => {
+  res.json({
+    setup: db.setup,
+    household: db.settings.household,
+    users: db.users.map(u => ({ id: u.id, name: u.name, initial: u.initial, color: u.color })),
+  });
+});
+
+app.post('/api/setup', (req, res) => {
+  if (db.setup) return res.status(400).json({ error: 'già configurato' });
+  const { pin, players, household, babyName } = req.body || {};
+  if (!pin || String(pin).length < 4) return res.status(400).json({ error: 'PIN di almeno 4 cifre' });
+  if (!Array.isArray(players) || players.length !== 2 || players.some(p => !p.name)) return res.status(400).json({ error: 'servono due giocatori' });
+  const colors = ['#f27ebd', '#f27ebd'];
+  db.users = players.map((p, i) => ({
+    id: uid(), name: clampStr(p.name, 24), initial: clampStr(p.name, 1).toUpperCase(),
+    color: colors[i], balance: 0, pronoun: p.pronoun === 'lei' ? 'lei' : 'lui',
+  }));
+  db.pinHash = hashPin(pin);
+  if (household) db.settings.household = clampStr(household, 40);
+  if (babyName) db.settings.babyName = clampStr(babyName, 30);
+  db.medTypes = [
+    { id: uid(), name: 'Tachipirina', dose: '', unit: 'ml', intervalH: 6 },
+    { id: uid(), name: 'Vitamina D', dose: '', unit: 'gocce', intervalH: 24 },
+  ];
+  db.rewards = [
+    { id: uid(), title: 'Massaggio di 20 minuti', price: 5000, by: null },
+    { id: uid(), title: 'Scelgo io il film', price: 1500, by: null },
+    { id: uid(), title: 'Colazione a letto', price: 4000, by: null },
+    { id: uid(), title: 'Pomeriggio libero', price: 12000, by: null },
+  ];
+  db.setup = true;
+  persist();
+  res.json({ ok: true });
+});
+
+app.post('/api/login', (req, res) => {
+  const { pin, userId } = req.body || {};
+  if (!db.setup) return res.status(400).json({ error: 'non configurato' });
+  if (hashPin(pin) !== db.pinHash) return res.status(401).json({ error: 'PIN errato' });
+  if (!userById(userId)) return res.status(400).json({ error: 'giocatore sconosciuto' });
+  const token = crypto.randomBytes(24).toString('hex');
+  db.tokens[token] = userId;
+  persist();
+  res.json({ token });
+});
+
+app.post('/api/logout', auth, (req, res) => {
+  const t = (req.headers.authorization || '').replace('Bearer ', '');
+  delete db.tokens[t];
+  persist();
+  res.json({ ok: true });
+});
+
+app.get('/api/state', auth, (req, res) => res.json(publicState(req.userId)));
+
+app.get('/api/stream', auth, (req, res) => {
+  res.set({ 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive', 'X-Accel-Buffering': 'no' });
+  res.flushHeaders();
+  res.write(`data: ${JSON.stringify({ type: 'hello', version: db.version })}\n\n`);
+  const c = { res, userId: req.userId };
+  clients.add(c);
+  req.on('close', () => clients.delete(c));
+});
+
+// ---------------------------------------------------------------- impostazioni / profilo
+app.patch('/api/settings', auth, (req, res) => {
+  const b = req.body || {};
+  const s = db.settings;
+  if (b.household != null) s.household = clampStr(b.household, 40);
+  if (b.babyName != null) s.babyName = clampStr(b.babyName, 30);
+  if (b.radius != null) s.radius = Math.max(30, Math.min(2000, Number(b.radius) || 150));
+  if (b.home !== undefined) s.home = cleanPlace(b.home);
+  if (b.newPin) {
+    if (String(b.newPin).length < 4) return res.status(400).json({ error: 'PIN troppo corto' });
+    db.pinHash = hashPin(b.newPin);
+  }
+  persist();
+  res.json({ ok: true });
+});
+
+app.patch('/api/users/:id', auth, (req, res) => {
+  const u = userById(req.params.id);
+  if (!u) return res.status(404).end();
+  const b = req.body || {};
+  if (b.name) { u.name = clampStr(b.name, 24); u.initial = u.name[0].toUpperCase(); }
+  if (b.color) u.color = clampStr(b.color, 9);
+  if (b.pronoun) u.pronoun = b.pronoun === 'lei' ? 'lei' : 'lui';
+  persist();
+  res.json({ ok: true });
+});
+
+app.post('/api/location', auth, (req, res) => {
+  const { lat, lng, off } = req.body || {};
+  if (off) delete db.locations[req.userId];
+  else if (typeof lat === 'number' && typeof lng === 'number') db.locations[req.userId] = { lat, lng, ts: now() };
+  persist();
+  res.json({ ok: true });
+});
+
+// ---------------------------------------------------------------- push
+app.post('/api/push/subscribe', auth, (req, res) => {
+  const sub = req.body;
+  if (!sub || !sub.endpoint) return res.status(400).end();
+  const list = (db.pushSubs[req.userId] || []).filter(s => s.endpoint !== sub.endpoint);
+  list.push(sub);
+  db.pushSubs[req.userId] = list.slice(-5);
+  persist();
+  res.json({ ok: true });
+});
+app.post('/api/push/test', auth, async (req, res) => {
+  await push(req.userId, { kind: 'test', title: 'CONNESSIONE STABILITA', body: 'Le notifiche funzionano.', tag: 'test' });
+  res.json({ ok: true });
+});
+
+// ---------------------------------------------------------------- missioni
+app.post('/api/missions', auth, async (req, res) => {
+  const b = req.body || {};
+  const assignee = userById(b.assignee) ? b.assignee : other(req.userId).id;
+  const m = {
+    id: uid(),
+    subtitle: clampStr(b.subtitle, 60),
+    title: clampStr(b.title, 60) || 'Nuova missione',
+    details: clampStr(b.details, 500),
+    type: clampStr(b.type, 20) || 'cuore',
+    reward: Math.max(0, Math.min(1000000, Math.round(Number(b.reward) || 0))),
+    hearts: Math.max(0, Math.min(3, Number(b.hearts) || 0)),
+    urgency: ['normale', 'urgente', 'pericolo'].includes(b.urgency) ? b.urgency : 'normale',
+    due: b.due || null,
+    objectives: cleanObjectives(b.objectives),
+    createdBy: req.userId,
+    assignee,
+    status: 'attiva',
+    seen: assignee === req.userId,
+    createdAt: now(),
+    completedAt: null,
+  };
+  db.missions.unshift(m);
+  persist();
+  res.json(m);
+  if (assignee !== req.userId) {
+    push(assignee, {
+      kind: 'mission', missionId: m.id, tag: 'mission-' + m.id,
+      title: 'NUOVA MISSIONE · ' + m.title.toUpperCase(),
+      body: `${req.user.name}: ${m.objectives[0]?.text || m.details || m.subtitle}` + (m.reward ? ` · ricompensa ${money(m.reward)}` : ''),
+    });
+  }
+});
+
+function findMission(req, res) {
+  const m = db.missions.find(x => x.id === req.params.id);
+  if (!m) { res.status(404).json({ error: 'missione non trovata' }); return null; }
+  return m;
+}
+
+app.patch('/api/missions/:id', auth, (req, res) => {
+  const m = findMission(req, res); if (!m) return;
+  if (m.createdBy !== req.userId) return res.status(403).json({ error: 'solo chi ha creato la missione può modificarla' });
+  const b = req.body || {};
+  for (const k of ['subtitle', 'title', 'details', 'type']) if (b[k] != null) m[k] = clampStr(b[k], k === 'details' ? 500 : 60);
+  if (b.reward != null && m.status === 'attiva') m.reward = Math.max(0, Math.round(Number(b.reward) || 0));
+  if (b.hearts != null) m.hearts = Math.max(0, Math.min(3, Number(b.hearts) || 0));
+  if (b.urgency) m.urgency = b.urgency;
+  if (b.due !== undefined) m.due = b.due;
+  if (b.objectives) m.objectives = cleanObjectives(b.objectives);
+  if (b.assignee && userById(b.assignee)) m.assignee = b.assignee;
+  persist();
+  res.json(m);
+});
+
+app.post('/api/missions/:id/seen', auth, (req, res) => {
+  const m = findMission(req, res); if (!m) return;
+  if (m.assignee === req.userId && !m.seen) { m.seen = true; persist(); }
+  res.json({ ok: true });
+});
+
+app.post('/api/missions/:id/objectives/:oid', auth, (req, res) => {
+  const m = findMission(req, res); if (!m) return;
+  const o = m.objectives.find(x => x.id === req.params.oid);
+  if (!o) return res.status(404).end();
+  o.done = !o.done; o.doneAt = o.done ? now() : null;
+  persist();
+  res.json(m);
+});
+
+app.post('/api/missions/:id/complete', auth, async (req, res) => {
+  const m = findMission(req, res); if (!m) return;
+  if (m.status !== 'attiva') return res.status(400).json({ error: 'missione non attiva' });
+  if (m.assignee !== req.userId) return res.status(403).json({ error: 'non è la tua missione' });
+  m.status = 'completata'; m.completedAt = now();
+  m.objectives.forEach(o => { if (!o.done) { o.done = true; o.doneAt = now(); } });
+  if (m.reward && m.createdBy !== m.assignee) tx(m.assignee, m.reward, 'Missione: ' + m.title, m.id);
+  persist();
+  res.json(m);
+  if (m.createdBy !== m.assignee) {
+    push(m.createdBy, {
+      kind: 'done', missionId: m.id, tag: 'done-' + m.id,
+      title: 'MISSIONE COMPIUTA',
+      body: `${req.user.name} ha completato "${m.title}"` + (m.reward ? ` e ha guadagnato ${money(m.reward)}` : ''),
+    });
+  }
+});
+
+app.post('/api/missions/:id/cancel', auth, async (req, res) => {
+  const m = findMission(req, res); if (!m) return;
+  if (m.createdBy !== req.userId && m.assignee !== req.userId) return res.status(403).end();
+  m.status = m.createdBy === req.userId ? 'annullata' : 'rifiutata';
+  m.completedAt = now();
+  persist();
+  res.json(m);
+  const to = m.createdBy === req.userId ? m.assignee : m.createdBy;
+  if (to !== req.userId) push(to, {
+    kind: 'cancel', missionId: m.id, tag: 'mission-' + m.id,
+    title: m.status === 'annullata' ? 'MISSIONE ANNULLATA' : 'MISSIONE FALLITA',
+    body: `${req.user.name} ha ${m.status === 'annullata' ? 'annullato' : 'rifiutato'} "${m.title}"`,
+  });
+});
+
+app.delete('/api/missions/:id', auth, (req, res) => {
+  const m = findMission(req, res); if (!m) return;
+  if (m.createdBy !== req.userId) return res.status(403).end();
+  db.missions = db.missions.filter(x => x.id !== m.id);
+  persist();
+  res.json({ ok: true });
+});
+
+// ---------------------------------------------------------------- luoghi
+app.post('/api/places', auth, (req, res) => {
+  const p = cleanPlace(req.body);
+  if (!p) return res.status(400).end();
+  const place = { id: uid(), ...p, name: clampStr(req.body.name, 60) || p.label, type: clampStr(req.body.type, 20) || 'pin', by: req.userId };
+  db.places.push(place);
+  persist();
+  res.json(place);
+});
+app.delete('/api/places/:id', auth, (req, res) => {
+  db.places = db.places.filter(p => p.id !== req.params.id);
+  persist();
+  res.json({ ok: true });
+});
+
+// ---------------------------------------------------------------- banca / negozio
+app.post('/api/transfer', auth, async (req, res) => {
+  const amount = Math.round(Number(req.body.amount) || 0);
+  const to = other(req.userId);
+  if (amount <= 0) return res.status(400).json({ error: 'importo non valido' });
+  if (req.user.balance < amount) return res.status(400).json({ error: 'fondi insufficienti' });
+  const note = clampStr(req.body.note, 80);
+  tx(req.userId, -amount, 'Bonifico a ' + to.name + (note ? ' · ' + note : ''));
+  tx(to.id, amount, 'Bonifico da ' + req.user.name + (note ? ' · ' + note : ''));
+  persist();
+  res.json({ ok: true });
+  push(to.id, { kind: 'money', tag: 'money', title: 'BONIFICO RICEVUTO', body: `${req.user.name} ti ha inviato ${money(amount)}` + (note ? ` · ${note}` : '') });
+});
+
+app.post('/api/rewards', auth, (req, res) => {
+  const r = { id: uid(), title: clampStr(req.body.title, 80), price: Math.max(1, Math.round(Number(req.body.price) || 0)), by: req.userId };
+  if (!r.title) return res.status(400).end();
+  db.rewards.push(r);
+  persist();
+  res.json(r);
+});
+app.delete('/api/rewards/:id', auth, (req, res) => {
+  db.rewards = db.rewards.filter(r => r.id !== req.params.id);
+  persist();
+  res.json({ ok: true });
+});
+app.post('/api/rewards/:id/buy', auth, async (req, res) => {
+  const r = db.rewards.find(x => x.id === req.params.id);
+  if (!r) return res.status(404).end();
+  if (req.user.balance < r.price) return res.status(400).json({ error: 'fondi insufficienti' });
+  tx(req.userId, -r.price, 'Acquisto: ' + r.title, r.id);
+  persist();
+  res.json({ ok: true });
+  const to = other(req.userId);
+  push(to.id, { kind: 'buy', tag: 'buy-' + r.id, title: 'ACQUISTO EFFETTUATO', body: `${req.user.name} ha riscattato "${r.title}" (${money(r.price)}). Tocca a te!` });
+});
+
+// ---------------------------------------------------------------- calendario
+function cleanEvent(b) {
+  return {
+    title: clampStr(b.title, 80) || 'Appuntamento',
+    start: Number(b.start) || now(),
+    end: b.end ? Number(b.end) : null,
+    allDay: !!b.allDay,
+    who: ['entrambi', ...db.users.map(u => u.id)].includes(b.who) ? b.who : 'entrambi',
+    place: cleanPlace(b.place),
+    notes: clampStr(b.notes, 400),
+    remind: b.remind == null ? 30 : Math.max(0, Number(b.remind) || 0), // minuti prima, 0 = niente
+    category: clampStr(b.category, 20) || 'generale',
+  };
+}
+app.post('/api/events', auth, (req, res) => {
+  const e = { id: uid(), ...cleanEvent(req.body || {}), by: req.userId, reminded: false };
+  db.events.push(e);
+  persist();
+  res.json(e);
+  const to = other(req.userId);
+  if (e.who !== req.userId) push(to.id, {
+    kind: 'event', tag: 'event-' + e.id, title: 'NUOVO APPUNTAMENTO',
+    body: `${e.title} · ${new Date(e.start).toLocaleString('it-IT', { weekday: 'short', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit', timeZone: process.env.TZ || 'Europe/Rome' })}`,
+  });
+});
+app.patch('/api/events/:id', auth, (req, res) => {
+  const e = db.events.find(x => x.id === req.params.id);
+  if (!e) return res.status(404).end();
+  Object.assign(e, cleanEvent({ ...e, ...req.body }), { reminded: false });
+  persist();
+  res.json(e);
+});
+app.delete('/api/events/:id', auth, (req, res) => {
+  db.events = db.events.filter(e => e.id !== req.params.id);
+  persist();
+  res.json({ ok: true });
+});
+
+// promemoria appuntamenti
+setInterval(() => {
+  if (!db || !db.setup) return;
+  const t = now();
+  let changed = false;
+  for (const e of db.events) {
+    if (e.reminded || !e.remind) continue;
+    const at = e.start - e.remind * 60000;
+    if (t >= at && t < e.start + 3600000) {
+      e.reminded = true; changed = true;
+      const targets = e.who === 'entrambi' ? db.users.map(u => u.id) : [e.who];
+      const when = e.remind >= 60 ? `tra ${Math.round(e.remind / 60)} h` : `tra ${e.remind} min`;
+      targets.forEach(id => push(id, { kind: 'event', tag: 'event-' + e.id, title: 'PROMEMORIA · ' + e.title.toUpperCase(), body: `${when}` + (e.place ? ` · ${e.place.label}` : '') }));
+    }
+  }
+  if (changed) persist();
+}, 30000);
+
+// ---------------------------------------------------------------- bambina
+const babyCollections = { feeds: 'feeds', meds: 'meds', diapers: 'diapers' };
+app.post('/api/baby/:kind', auth, (req, res) => {
+  const col = babyCollections[req.params.kind];
+  if (!col) return res.status(404).end();
+  const b = req.body || {};
+  const item = { id: uid(), ts: Number(b.ts) || now(), by: req.userId, notes: clampStr(b.notes, 200) };
+  if (col === 'feeds') Object.assign(item, { kind: clampStr(b.kind, 20) || 'biberon', amount: Number(b.amount) || 0, unit: clampStr(b.unit, 8) || 'ml', side: clampStr(b.side, 10), minutes: Number(b.minutes) || 0, food: clampStr(b.food, 60) });
+  if (col === 'meds') Object.assign(item, { medId: clampStr(b.medId, 30), name: clampStr(b.name, 40), dose: clampStr(b.dose, 20), unit: clampStr(b.unit, 12) });
+  if (col === 'diapers') Object.assign(item, { kind: clampStr(b.kind, 20) || 'pipì' });
+  db[col].unshift(item);
+  db[col] = db[col].slice(0, 2000);
+  persist();
+  res.json(item);
+  const to = other(req.userId);
+  const n = db.settings.babyName;
+  const msg = col === 'feeds' ? `${n} ha mangiato${item.amount ? ` ${item.amount} ${item.unit}` : ''} (${item.kind})`
+    : col === 'meds' ? `${n}: dato ${item.name}${item.dose ? ` ${item.dose} ${item.unit}` : ''}`
+    : `${n}: cambio pannolino (${item.kind})`;
+  push(to.id, { kind: 'baby', tag: 'baby-' + col, title: 'AGGIORNAMENTO · ' + n.toUpperCase(), body: `${msg} — registrato da ${req.user.name}`, silent: true });
+});
+app.delete('/api/baby/:kind/:id', auth, (req, res) => {
+  const col = babyCollections[req.params.kind];
+  if (!col) return res.status(404).end();
+  db[col] = db[col].filter(x => x.id !== req.params.id);
+  persist();
+  res.json({ ok: true });
+});
+app.post('/api/medtypes', auth, (req, res) => {
+  const b = req.body || {};
+  const m = { id: uid(), name: clampStr(b.name, 40), dose: clampStr(b.dose, 20), unit: clampStr(b.unit, 12) || 'ml', intervalH: Math.max(0, Number(b.intervalH) || 0) };
+  if (!m.name) return res.status(400).end();
+  db.medTypes.push(m);
+  persist();
+  res.json(m);
+});
+app.delete('/api/medtypes/:id', auth, (req, res) => {
+  db.medTypes = db.medTypes.filter(m => m.id !== req.params.id);
+  persist();
+  res.json({ ok: true });
+});
+
+// ---------------------------------------------------------------- statici
+const pub = path.join(__dirname, '..', 'public');
+app.use('/vendor/maplibre', express.static(path.join(__dirname, '..', 'node_modules', 'maplibre-gl', 'dist'), { maxAge: '30d' }));
+app.get('/sw.js', (req, res) => { res.set('Cache-Control', 'no-cache'); res.sendFile(path.join(pub, 'sw.js')); });
+app.use(express.static(pub, { maxAge: 0 }));
+app.get(/^\/(?!api\/).*/, (req, res) => res.sendFile(path.join(pub, 'index.html')));
+
+// ---------------------------------------------------------------- avvio
+(async () => {
+  db = (await store.load()) || emptyDb();
+  db = { ...emptyDb(), ...db, settings: { ...emptyDb().settings, ...(db.settings || {}) } };
+  initVapid();
+  await store.save(db);
+  app.listen(PORT, () => console.log(`Missioni in ascolto su :${PORT} (storage: ${store.kind})`));
+})();

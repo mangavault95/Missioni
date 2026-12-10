@@ -1,0 +1,19 @@
+{
+  "name": "missioni",
+  "version": "1.0.0",
+  "description": "Faccende di casa in stile missioni",
+  "main": "server/index.js",
+  "scripts": {
+    "start": "node server/index.js"
+  },
+  "dependencies": {
+    "express": "^4.22.3",
+    "maplibre-gl": "^4.7.1",
+    "pg": "^8.23.1",
+    "web-push": "^4.0.0"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "private": true
+}
