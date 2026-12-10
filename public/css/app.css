@@ -54,8 +54,9 @@ svg { width: 1em; height: 1em; display: block; }
 .tabs::-webkit-scrollbar { display: none; }
 .tab { font-family: var(--cond); font-weight: 700; font-size: 16px; letter-spacing: .04em; text-transform: uppercase; color: var(--muted); padding: 8px 10px 6px; white-space: nowrap; border-bottom: 3px solid transparent; position: relative; }
 .tab.on { color: #fff; border-bottom-color: var(--pink); }
-.tab.todo { color: var(--pink); text-shadow: 0 0 10px rgba(242,126,189,.55); }
-.tab .dot { position: absolute; top: 5px; right: 2px; width: 7px; height: 7px; border-radius: 50%; background: var(--pink); box-shadow: 0 0 6px var(--pink); }
+.tab .dot { position: absolute; top: 6px; right: 1px; width: 8px; height: 8px; border-radius: 50%; background: var(--pink); box-shadow: 0 0 0 2px #15162d; }
+.tab .dot.new { animation: dotpulse 1.6s ease-out infinite; }
+@keyframes dotpulse { 0% { box-shadow: 0 0 0 2px #15162d, 0 0 0 2px rgba(242,126,189,.7); } 100% { box-shadow: 0 0 0 2px #15162d, 0 0 0 9px rgba(242,126,189,0); } }
 .cash { font-family: var(--cond); font-weight: 800; font-size: 22px; color: var(--money); text-shadow: 0 1px 0 #0a3a1d, 0 0 8px rgba(0,0,0,.6); flex: none; letter-spacing: .02em; }
 
 /* ---------- pannello ---------- */

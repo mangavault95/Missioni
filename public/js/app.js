@@ -205,7 +205,7 @@ function renderTopbar() {
   const active = S.missions.filter(x => x.assignee === S.me && x.status === 'attiva').length;
   $('#topbar').innerHTML = `
     <div class="brand"><span class="av" style="background:${esc(m.color)}">${esc(m.initial)}</span></div>
-    <nav class="tabs">${TABS().map(([k, l]) => `<button class="tab ${ui.tab === k ? 'on' : ''} ${k === 'missioni' && active ? 'todo' : ''}" data-act="tab" data-tab="${k}">${esc(l)}${k === 'missioni' && unseen ? '<span class="dot"></span>' : ''}</button>`).join('')}</nav>
+    <nav class="tabs">${TABS().map(([k, l]) => `<button class="tab ${ui.tab === k ? 'on' : ''}" data-act="tab" data-tab="${k}">${esc(l)}${k === 'missioni' && active ? `<span class="dot ${unseen ? 'new' : ''}"></span>` : ''}</button>`).join('')}</nav>
     <div class="cash">${money(m.balance)}</div>`;
   $('#topbar .tab.on')?.scrollIntoView({ inline: 'center', block: 'nearest' });
 }
