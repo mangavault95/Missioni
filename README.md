@@ -32,11 +32,22 @@ Al primo avvio si configurano i due giocatori, il nome della bimba e un PIN cond
 
 Le chiavi VAPID per le push vengono generate al primo avvio e salvate nel database.
 
-## Pubblicazione
+## Pubblicazione gratuita
 
 Serve HTTPS (geolocalizzazione, service worker e push lo richiedono).
-`render.yaml` descrive un servizio Render con disco persistente; in alternativa qualsiasi
-host Node con disco o un Postgres (`DATABASE_URL`).
+
+- **Server**: Render, piano *free* (`render.yaml`). Il server fa un ping a se stesso ogni
+  10 minuti (`RENDER_EXTERNAL_URL`) per non andare in sospensione.
+- **Database**: Postgres gratuito su [Neon](https://neon.tech). Copia la *connection string*
+  e incollala su Render come variabile `DATABASE_URL`. Senza, il server usa un file che
+  Render cancella a ogni riavvio (l'app lo segnala in PROFILO).
+
+## Avvisi di arrivo con l'app Comandi (iPhone)
+
+In PROFILO › *Avvisi di arrivo ad app chiusa* ogni luogo salvato ha un link personale
+`/api/arrive?k=…&place=…`. Un'automazione *Arrivo* dell'app Comandi che apre quel link
+(azione *Ottieni contenuto dell'URL*) fa partire una notifica push se in quel luogo
+c'è una tua missione attiva.
 
 ## iPhone
 

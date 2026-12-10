@@ -2,15 +2,15 @@ services:
   - type: web
     name: missioni
     runtime: node
-    plan: starter
-    buildCommand: npm ci
+    plan: free
+    region: frankfurt
+    buildCommand: npm ci --omit=dev
     startCommand: npm start
+    healthCheckPath: /api/ping
     envVars:
       - key: TZ
         value: Europe/Rome
-      - key: DATA_DIR
-        value: /var/data
-    disk:
-      name: missioni-data
-      mountPath: /var/data
-      sizeGB: 1
+      - key: NODE_VERSION
+        value: "22"
+      - key: DATABASE_URL
+        sync: false

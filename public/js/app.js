@@ -167,7 +167,8 @@ function connectStream() {
 document.addEventListener('visibilitychange', () => { if (!document.hidden && S && token) refresh().catch(() => {}); });
 
 function onNotify(n) {
-  if (n.kind === 'mission') { sfx.newMission(); toast(n.title, n.body, '', 6000); }
+  if (n.kind === 'near') { sfx.near(); toast(n.title, n.body, '', 8000); }
+  else if (n.kind === 'mission') { sfx.newMission(); toast(n.title, n.body, '', 6000); }
   else if (n.kind === 'done') { sfx.cash(); toast(n.title, n.body, '', 6000); }
   else if (n.kind === 'cancel') { sfx.fail(); toast(n.title, n.body, 'err'); }
   else if (n.kind === 'money' || n.kind === 'buy') { sfx.cash(); toast(n.title, n.body, '', 6000); }
@@ -638,11 +639,13 @@ function viewProfile() {
       <div class="tile"><div class="k">Missioni date</div><div class="v">${given}</div><div class="s">&nbsp;</div></div>
     </div>
 
+    ${S.ephemeral ? `<div class="card" style="border-left:3px solid var(--red);font-size:13px"><b>⚠ Dati non permanenti.</b> Il server non ha ancora un database: missioni e registri si perdono al prossimo riavvio. Va impostata la variabile DATABASE_URL su Render.</div>` : ''}
     <div class="h2">Notifiche</div>
     <div class="switch"><div class="t">Notifiche push<small>${notifOk ? 'Attive su questo dispositivo' : isIOS() && !navigator.standalone ? 'Su iPhone: prima aggiungi l’app alla schermata Home (Condividi › Aggiungi a Home), poi aprila da lì' : 'Ricevi missioni e promemoria anche ad app chiusa'}</small></div>
       ${notifOk ? `<button class="btn sm ghost" data-act="testPush">Prova</button>` : `<button class="btn sm primary" data-act="enablePush">Attiva</button>`}</div>
     <div class="switch"><div class="t">Avvisi di prossimità<small>Ti avvisa quando passi vicino al luogo di una tua missione (app aperta o in background)</small></div>${toggle('toggleGeo', pref.geo)}</div>
     <div class="switch"><div class="t">Condividi posizione con ${esc(p.name)}<small>${ploc ? `${esc(p.name)} ha aggiornato la sua ${ago(ploc.ts)}` : 'Vi vedrete sulla mappa come in partita'}</small></div>${toggle('toggleShare', pref.share)}</div>
+    ${shortcutSection()}
     <div class="label">Raggio di avviso</div>
     ${seg('settings.radius', [[100, '100 m'], [150, '150 m'], [250, '250 m'], [500, '500 m']], S.settings.radius, 'saveRadius')}
 
@@ -672,6 +675,23 @@ function viewProfile() {
     <div class="note">${isIOS() ? 'iPhone: apri questo sito con Safari › tocca Condividi › <b>Aggiungi alla schermata Home</b>. Le notifiche push su iPhone funzionano solo dall’app installata.' : 'Android/Chrome: menu ⋮ › <b>Installa app</b> (o "Aggiungi a schermata Home").'}</div>
     <div style="height:18px"></div>
     <button class="btn danger" data-act="logout">Esci</button>`;
+}
+
+function arriveUrl(placeId) { return `${location.origin}/api/arrive?k=${S.shortcutKey}&place=${placeId}`; }
+function shortcutSection() {
+  const list = [...(S.settings.home ? [{ id: 'home', name: 'Casa', type: 'casa' }] : []), ...S.places];
+  return `<div class="switch" style="display:block"><div class="t">Avvisi di arrivo ad app chiusa<small>Con l'app <b>Comandi</b> di iPhone: quando arrivi in un luogo salvato, iOS avvisa il server e, se lì hai una missione, ti arriva la notifica. Si configura una volta per luogo, su ogni telefono.</small></div>
+    <button class="btn ghost sm" style="width:100%;margin-top:10px" data-act="toggleHowto">${ui.howto ? 'Nascondi istruzioni' : 'Come si configura'}</button>
+    ${ui.howto ? `<div class="card" style="font-size:13px;line-height:1.5">
+      <b class="kbd">1.</b> Tocca <b>Copia link</b> accanto al luogo qui sotto.<br>
+      <b class="kbd">2.</b> Apri <b>Comandi</b> › <b>Automazione</b> › <b>+</b> › <b>Arrivo</b>.<br>
+      <b class="kbd">3.</b> In <b>Posizione</b> scegli lo stesso luogo (cerca l'indirizzo), poi seleziona <b>Esegui immediatamente</b> › <b>Avanti</b>.<br>
+      <b class="kbd">4.</b> <b>Nuovo comando vuoto</b> › <b>Aggiungi azione</b> › cerca <b>Ottieni contenuto dell'URL</b> › tocca "URL" e <b>incolla</b> il link.<br>
+      <b class="kbd">5.</b> Tocca <b>Fine</b>. Fatto: le notifiche push devono essere attive (sopra).</div>` : ''}
+    <div class="list" style="margin-top:6px">${list.map(p => `<div class="li"><span class="ic">${icon(p.type)}</span><div class="t"><b>${esc(p.name)}</b></div>
+      <button class="btn sm ghost" data-act="copyArrive" data-id="${p.id}">Copia link</button>
+      <button class="btn sm ghost" data-act="testArrive" data-id="${p.id}" title="Prova">${ICONS.bell}</button></div>`).join('') || '<div class="muted" style="padding:8px 0">Imposta la casa e salva dei luoghi qui sotto per ottenere i link.</div>'}</div>
+    <button class="btn sm ghost" style="width:100%;margin-top:8px;color:var(--muted)" data-act="rotateKey">Rigenera i link (disattiva i vecchi)</button></div>`;
 }
 
 // =====================================================================  SHEET (moduli modali)
@@ -976,6 +996,20 @@ const A = {
 
   // profilo
   async enablePush() { await enablePush(); renderPanel(true); },
+  toggleHowto() { ui.howto = !ui.howto; renderPanel(true); },
+  async copyArrive(d) {
+    const url = arriveUrl(d.id);
+    try { await navigator.clipboard.writeText(url); toast('LINK COPIATO', 'Ora incollalo nell’azione "Ottieni contenuto dell’URL"'); }
+    catch { prompt('Copia questo link:', url); }
+  },
+  async testArrive(d) {
+    const r = await fetch(arriveUrl(d.id)).then(r => r.text());
+    toast('PROVA ARRIVO', r);
+  },
+  async rotateKey() {
+    if (!confirm('I link già inseriti nei Comandi smetteranno di funzionare. Continuare?')) return;
+    const r = await api('POST', '/api/shortcut/rotate'); S.shortcutKey = r.key; renderPanel(true);
+  },
   async testPush() { await api('POST', '/api/push/test'); },
   toggleGeo() { pref.geo = !pref.geo; pref.geo ? startGeo() : stopGeo(); renderPanel(true); },
   toggleShare() {

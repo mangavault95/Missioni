@@ -96,9 +96,16 @@ function auth(req, res, next) {
   next();
 }
 
+function shortcutKey(userId) {
+  db.shortcutKeys = db.shortcutKeys || {};
+  if (!db.shortcutKeys[userId]) { db.shortcutKeys[userId] = crypto.randomBytes(12).toString('hex'); persist(); }
+  return db.shortcutKeys[userId];
+}
+const EPHEMERAL = !!process.env.RENDER && !process.env.DATABASE_URL;
+
 function publicState(userId) {
-  const { pinHash, tokens, vapid, pushSubs, ...rest } = db;
-  return { ...rest, me: userId, pushKey: db.vapid.publicKey, hasPush: (pushSubs[userId] || []).length > 0 };
+  const { pinHash, tokens, vapid, pushSubs, shortcutKeys, ...rest } = db;
+  return { ...rest, me: userId, pushKey: db.vapid.publicKey, hasPush: (pushSubs[userId] || []).length > 0, shortcutKey: shortcutKey(userId), ephemeral: EPHEMERAL };
 }
 
 function tx(userId, amount, label, ref) {
@@ -234,6 +241,44 @@ app.post('/api/push/test', auth, async (req, res) => {
   await push(req.userId, { kind: 'test', title: 'CONNESSIONE STABILITA', body: 'Le notifiche funzionano.', tag: 'test' });
   res.json({ ok: true });
 });
+
+// ---------------------------------------------------------------- Comandi iPhone: "quando arrivo a…"
+app.post('/api/shortcut/rotate', auth, (req, res) => {
+  db.shortcutKeys[req.userId] = crypto.randomBytes(12).toString('hex');
+  persist();
+  res.json({ key: db.shortcutKeys[req.userId] });
+});
+function haversine(a, b) {
+  const R = 6371000, r = x => x * Math.PI / 180;
+  const h = Math.sin(r(b.lat - a.lat) / 2) ** 2 + Math.cos(r(a.lat)) * Math.cos(r(b.lat)) * Math.sin(r(b.lng - a.lng) / 2) ** 2;
+  return 2 * R * Math.asin(Math.sqrt(h));
+}
+app.all('/api/arrive', async (req, res) => {
+  const q = { ...req.query, ...(req.body || {}) };
+  const userId = Object.keys(db.shortcutKeys || {}).find(u => db.shortcutKeys[u] === q.k);
+  if (!userId || !userById(userId)) return res.status(401).type('text').send('Chiave non valida');
+  let point = null;
+  if (q.place === 'home') point = db.settings.home;
+  else if (q.place) point = db.places.find(p => p.id === q.place) || null;
+  if (!point && q.lat && q.lng) point = { lat: Number(q.lat), lng: Number(q.lng) };
+  if (!point) return res.status(400).type('text').send('Luogo sconosciuto');
+  const R = Math.max(250, db.settings.radius || 150);
+  const hits = [];
+  for (const m of db.missions) {
+    if (m.status !== 'attiva' || m.assignee !== userId) continue;
+    const o = m.objectives.find(o => o.place && !o.done && haversine(point, o.place) <= R);
+    if (o) hits.push({ m, o });
+  }
+  for (const { m, o } of hits.slice(0, 3)) {
+    push(userId, {
+      kind: 'near', missionId: m.id, tag: 'near-' + m.id,
+      title: 'SEI VICINO · ' + m.title.toUpperCase(),
+      body: (o.text || m.title) + ' — ' + (o.place.label || '') + (m.reward ? ` · ${money(m.reward)}` : ''),
+    });
+  }
+  res.type('text').send(hits.length ? hits.map(h => h.m.title).join(', ') : 'Nessuna missione qui');
+});
+app.get('/api/ping', (req, res) => res.type('text').send('ok'));
 
 // ---------------------------------------------------------------- missioni
 app.post('/api/missions', auth, async (req, res) => {
@@ -510,4 +555,8 @@ app.get(/^\/(?!api\/).*/, (req, res) => res.sendFile(path.join(pub, 'index.html'
   initVapid();
   await store.save(db);
   app.listen(PORT, () => console.log(`Missioni in ascolto su :${PORT} (storage: ${store.kind})`));
+  // Render (piano gratuito) spegne il servizio dopo 15 min senza traffico: un ping periodico
+  // lo tiene sveglio, così promemoria e notifiche partono sempre.
+  const ext = process.env.RENDER_EXTERNAL_URL || process.env.KEEPALIVE_URL;
+  if (ext) setInterval(() => fetch(ext + '/api/ping').catch(() => {}), 10 * 60 * 1000);
 })();
