@@ -171,7 +171,7 @@ svg { width: 1em; height: 1em; display: block; }
 .objitem .go svg { width: 16px; height: 16px; }
 
 /* ---------- marker mappa ---------- */
-.mk { position: relative; width: 56px; height: 64px; cursor: pointer; }
+.mk { width: 56px; height: 64px; cursor: pointer; }
 .mk .ring { position: absolute; left: 3px; top: 0; width: 50px; height: 50px; animation: spin 7s linear infinite; }
 .mk .ring circle { fill: none; stroke: #fff; stroke-width: 3; stroke-linecap: round; filter: drop-shadow(0 0 2px rgba(0,0,0,.4)); }
 .mk .drop { position: absolute; left: 12px; top: 8px; width: 32px; height: 32px; background: #15162d; border: 2px solid #0b0c1d; border-radius: 50% 50% 50% 0; transform: rotate(-45deg); box-shadow: 0 3px 8px rgba(0,0,0,.45); }
@@ -194,7 +194,7 @@ svg { width: 1em; height: 1em; display: block; }
 .blip.home { background: #2a6fd6; }
 .blip.event { background: #7a4be0; }
 .blip-label { position: absolute; top: 28px; left: 50%; transform: translateX(-50%); font-size: 10.5px; font-weight: 700; color: #20234a; white-space: nowrap; text-shadow: 0 0 3px #fff, 0 0 3px #fff, 0 0 3px #fff; pointer-events: none; }
-.player { width: 30px; height: 30px; border-radius: 50%; display: grid; place-items: center; font-family: var(--cond); font-weight: 800; font-size: 17px; color: #15162d; border: 3px solid #fff; box-shadow: 0 0 0 0 rgba(242,126,189,.7); animation: pulse 2s infinite; position: relative; }
+.player { width: 30px; height: 30px; border-radius: 50%; display: grid; place-items: center; font-family: var(--cond); font-weight: 800; font-size: 17px; color: #15162d; border: 3px solid #fff; box-shadow: 0 0 0 0 rgba(242,126,189,.7); animation: pulse 2s infinite; }
 .player.me { width: 20px; height: 20px; background: #fff !important; border: 4px solid #2f7cf6; font-size: 0; }
 @keyframes pulse { 0% { box-shadow: 0 0 0 0 rgba(255,255,255,.7); } 70% { box-shadow: 0 0 0 14px rgba(255,255,255,0); } 100% { box-shadow: 0 0 0 0 rgba(255,255,255,0); } }
 .popcard { width: 290px; }
@@ -337,3 +337,6 @@ hr.sep { border: 0; border-top: 1px solid var(--line); margin: 18px 0; }
   .cash { font-size: 19px; }
 }
 .maplibregl-popup-anchor-left .popcard { filter: drop-shadow(0 10px 30px rgba(10,10,30,.45)); }
+
+/* i marker devono restare posizionati in assoluto da MapLibre */
+.maplibregl-marker { position: absolute !important; top: 0; left: 0; }

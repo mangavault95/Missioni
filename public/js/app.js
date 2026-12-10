@@ -1179,6 +1179,7 @@ function initMap() {
     attributionControl: { compact: true }, pitchWithRotate: false, dragRotate: false,
   });
   map.touchZoomRotate.disableRotation();
+  window.__map = map;
   map.on('click', e => {
     if (ui.mapPick) { map.easeTo({ center: e.lngLat }); return; }
   });
@@ -1196,7 +1197,6 @@ function mkMission(m, o, cls) {
 }
 function mkBlip(ic, cls, label) {
   const el = document.createElement('div');
-  el.style.position = 'relative';
   el.innerHTML = `<div class="blip ${cls}">${icon(ic)}</div>${label ? `<div class="blip-label">${esc(label)}</div>` : ''}`;
   return el;
 }
@@ -1216,7 +1216,10 @@ function syncMarkers() {
   // casa
   if (S.settings.home) { const h = S.settings.home; setMarker('home', [h.lng, h.lat], 'h' + h.lat + h.lng, () => mkBlip('casa', 'home', 'Casa'), null, 'center'); }
   // luoghi salvati
-  for (const p of S.places) setMarker('p:' + p.id, [p.lng, p.lat], p.name + p.type, () => mkBlip(p.type, '', p.name), null, 'center');
+  // un luogo salvato con sopra una missione attiva: si mostra solo la missione
+  const missionSpots = S.missions.filter(m => m.status === 'attiva').flatMap(m => m.objectives.filter(o => o.place && !o.done).map(o => o.place));
+  const covered = p => missionSpots.some(q => haversine(p, q) < 40);
+  for (const p of S.places) if (!covered(p)) setMarker('p:' + p.id, [p.lng, p.lat], p.name + p.type, () => mkBlip(p.type, '', p.name), null, 'center');
   // appuntamenti nei prossimi 7 giorni
   for (const e of S.events) if (e.place && e.start > Date.now() - 3600000 && e.start < Date.now() + 7 * 86400000)
     setMarker('e:' + e.id, [e.place.lng, e.place.lat], e.title + e.start, () => mkBlip('cal', 'event', `${e.title} · ${fmtDay(e.start)} ${fmtTime(e.start)}`), () => { go('calendario'); A.editEvent({ id: e.id }, null, { target: document.body }); }, 'center');
