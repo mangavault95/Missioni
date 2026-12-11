@@ -236,7 +236,8 @@ svg { width: 1em; height: 1em; display: block; }
 .dayhead { font-family: var(--cond); font-weight: 700; font-size: 13px; letter-spacing: .08em; color: var(--pink); text-transform: uppercase; margin: 16px 0 2px; }
 
 /* ---------- statistiche / tiles ---------- */
-.tiles { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.tiles { display: grid; grid-template-columns: 1fr 1fr; grid-auto-rows: 1fr; gap: 8px; }
+.tiles .tile { min-height: 104px; }
 .tile { background: var(--bg3); padding: 12px; border-left: 3px solid var(--pink); }
 .tile.wide { grid-column: 1 / -1; }
 .tile .k { font-family: var(--cond); font-weight: 600; font-size: 12px; letter-spacing: .08em; color: var(--muted); text-transform: uppercase; }
@@ -247,12 +248,12 @@ svg { width: 1em; height: 1em; display: block; }
 .tile.bad { border-left-color: var(--red); }
 .tile.sleep { border-left-color: #b48cff; position: relative; }
 .tile.sleep.on { border-left-color: #7ad3f0; background: linear-gradient(90deg, rgba(122,211,240,.12), var(--bg3) 70%); }
-.tile.sleep .sleepbtn { width: auto; margin-top: 10px; }
-.tile.sleep .sleepbtn svg { width: 16px; height: 16px; }
 .li[data-act="editSleep"] { cursor: pointer; }
 .quick { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin: 12px 0 4px; }
 .quick button { background: var(--field); height: 70px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; font-family: var(--cond); font-weight: 700; font-size: 14px; letter-spacing: .05em; text-transform: uppercase; }
 .quick button svg { width: 24px; height: 24px; color: var(--pink); }
+.quick button.on { background: #7ad3f0; color: #15162d; }
+.quick button.on svg { color: #15162d; }
 .quick button:active { background: var(--pink); color: #15162d; }
 .medrow { display: flex; align-items: center; gap: 10px; padding: 10px 12px; background: var(--bg3); margin-bottom: 6px; border-left: 3px solid var(--green); }
 .medrow.wait { border-left-color: var(--yellow); }

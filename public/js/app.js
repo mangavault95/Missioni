@@ -595,14 +595,14 @@ function viewBaby() {
       <div class="tile ${feedCls}"><div class="k">Ultimo pasto</div><div class="v">${lastFeed ? ago(lastFeed.ts) : '—'}</div>
         <div class="s">${lastFeed ? `${fmtTime(lastFeed.ts)} · ${feedDesc(lastFeed)}` : 'Nessun pasto registrato'}</div></div>
       <div class="tile"><div class="k">Oggi</div><div class="v">${today.length} ${today.length === 1 ? "pasto" : "pasti"}</div><div class="s">${todayMl ? `${todayMl} ml in totale` : '&nbsp;'}</div></div>
-      <div class="tile wide sleep ${sleeping ? 'on' : ''}"><div class="k">${sleeping ? 'Sta dormendo' : 'Sveglia da'}</div>
+      <div class="tile sleep ${sleeping ? 'on' : ''}"><div class="k">${sleeping ? 'Sta dormendo' : 'Sveglia da'}</div>
         <div class="v">${sl ? dur(now - (sleeping ? sl.ts : sl.end)) : '—'}</div>
-        <div class="s">${!sl ? 'Nessun pisolino registrato' : sleeping ? `Dalle ${fmtTime(sl.ts)}${sleeps[1]?.end ? ` · era sveglia da ${dur(sl.ts - sleeps[1].end)}` : ''}` : `Ultimo pisolino ${dur(sl.end - sl.ts)} (${fmtTime(sl.ts)}–${fmtTime(sl.end)})`}${sleptToday ? ` · oggi ${dur(sleptToday)} in ${napsToday || 1} ${napsToday === 1 || !napsToday ? 'pisolino' : 'pisolini'}` : ''}</div>
-        <button class="btn ${sleeping ? 'primary' : 'ghost'} sm sleepbtn" data-act="${sleeping ? 'sleepEnd' : 'sleepStart'}">${sleeping ? `${ICONS.sun} Si è svegliata` : `${ICONS.moon} Inizia pisolino`}</button></div>
-      <div class="tile wide"><div class="k">Ultimo pannolino</div><div class="v" style="font-size:22px">${lastDiaper ? `${ago(lastDiaper.ts)} · ${esc(lastDiaper.kind)}` : '—'}</div></div>
+        <div class="s">${!sl ? 'Nessun pisolino' : sleeping ? `Dalle ${fmtTime(sl.ts)}` : `Ultimo: ${dur(sl.end - sl.ts)}`}${sleptToday ? ` · oggi ${dur(sleptToday)}` : ''}</div></div>
+      <div class="tile"><div class="k">Ultimo pannolino</div><div class="v">${lastDiaper ? ago(lastDiaper.ts) : '—'}</div>
+        <div class="s">${lastDiaper ? `${fmtTime(lastDiaper.ts)} · ${esc(lastDiaper.kind)}` : 'Nessun cambio registrato'}</div></div>
     </div>
     <div class="quick">
-      <button data-act="sheet" data-type="sleep">${ICONS.moon}Nanna</button>
+      ${sleeping ? `<button class="on" data-act="sleepEnd">${ICONS.sun}Sveglia</button>` : `<button data-act="sheet" data-type="sleep">${ICONS.moon}Nanna</button>`}
       <button data-act="sheet" data-type="feed">${ICONS.bimba}Pasto</button>
       <button data-act="sheet" data-type="med">${ICONS.pill}Medicina</button>
       <button data-act="sheet" data-type="diaper">${ICONS.drop}Pannolino</button>
@@ -610,9 +610,13 @@ function viewBaby() {
     <div class="h2">Medicine</div>
     ${medRows || '<div class="muted">Nessuna medicina configurata.</div>'}
     <button class="btn ghost sm" style="width:100%;margin-top:6px" data-act="sheet" data-type="medtype">${ICONS.plus} Aggiungi / gestisci medicine</button>
-    <div class="h2">Registro</div>
-    ${babyLog()}
-    <button class="fold ${ui.qaOpen ? 'open' : ''}" data-act="toggleQa">
+    <button class="fold ${ui.logOpen ? 'open' : ''}" data-act="toggleLog" style="margin-top:22px">
+      <span class="fold-ic">${ICONS.clock}</span>
+      <span class="fold-t"><b>Registro</b><small>${logSummary()}</small></span>
+      <span class="fold-ch"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg></span>
+    </button>
+    ${ui.logOpen ? `<div class="fold-body">${babyLog()}</div>` : ''}
+    <button class="fold ${ui.qaOpen ? 'open' : ''}" data-act="toggleQa" style="margin-top:8px">
       <span class="fold-ic">${ICONS.bell}</span>
       <span class="fold-t"><b>Pulsanti rapidi iPhone</b><small>Widget, schermata di blocco, Siri</small></span>
       <span class="fold-ch"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg></span>
@@ -652,6 +656,11 @@ function feedDesc(f) {
   if (f.kind === 'seno') return `seno${f.side ? ' ' + f.side : ''}${f.minutes ? ` · ${f.minutes} min` : ''}`;
   if (f.kind === 'pappa') return `pappa${f.food ? ': ' + esc(f.food) : ''}${f.amount ? ` · ${f.amount} ${f.unit}` : ''}`;
   return `${f.kind}${f.amount ? ` · ${f.amount} ${f.unit}` : ''}`;
+}
+function logSummary() {
+  const t0 = startOfDay(Date.now());
+  const n = [S.feeds, S.meds, S.diapers, S.sleeps || []].reduce((a, c) => a + c.filter(x => x.ts >= t0).length, 0);
+  return n ? `${n} ${n === 1 ? 'voce' : 'voci'} oggi · pasti, medicine, pannolini, nanna` : 'Nessuna voce oggi';
 }
 function babyLog() {
   const items = [
@@ -1195,6 +1204,7 @@ const A = {
   },
   navRemember() { ui.navRemember = !ui.navRemember; renderSheet(); },
   setNavApp(d) { if (d.app === 'ask') localStorage.removeItem('navApp'); else localStorage.setItem('navApp', d.app); renderPanel(true); },
+  toggleLog() { ui.logOpen = !ui.logOpen; renderPanel(true); },
   toggleQa() { ui.qaOpen = !ui.qaOpen; renderPanel(true); },
   toggleQaHow() { ui.qaHow = !ui.qaHow; renderPanel(true); },
   async copyQuick(d) {
