@@ -40,6 +40,7 @@ function emptyDb() {
     meds: [],
     medTypes: [],
     diapers: [],
+    sleeps: [],           // pisolini {id,ts(inizio),end|null,by,endBy}
     rewards: [],
     locations: {},        // userId -> {lat,lng,ts}
     calendars: [],        // calendari esterni {id,url,name,color,lastSync,lastError,count}
@@ -552,12 +553,18 @@ app.get('/api/calendar.ics', (req, res) => {
 });
 
 // ---------------------------------------------------------------- bambina
-const babyCollections = { feeds: 'feeds', meds: 'meds', diapers: 'diapers' };
+const babyCollections = { feeds: 'feeds', meds: 'meds', diapers: 'diapers', sleeps: 'sleeps' };
+const openSleep = () => db.sleeps.find(x => !x.end);
 function addBaby(col, b, user) {
   const item = { id: uid(), ts: Number(b.ts) || now(), by: user.id, notes: clampStr(b.notes, 200) };
   if (col === 'feeds') Object.assign(item, { kind: clampStr(b.kind, 20) || 'biberon', amount: Number(b.amount) || 0, unit: clampStr(b.unit, 8) || 'ml', side: clampStr(b.side, 10), minutes: Number(b.minutes) || 0, food: clampStr(b.food, 60) });
   if (col === 'meds') Object.assign(item, { medId: clampStr(b.medId, 30), name: clampStr(b.name, 40), dose: clampStr(b.dose, 20), unit: clampStr(b.unit, 12) });
   if (col === 'diapers') Object.assign(item, { kind: clampStr(b.kind, 20) || 'pipì' });
+  if (col === 'sleeps') {
+    const end = Number(b.end) || null;
+    Object.assign(item, { end: end && end > item.ts ? end : null, endBy: end ? user.id : null });
+    if (!item.end) db.sleeps.forEach(x => { if (!x.end) { x.end = Math.max(x.ts + 60000, Math.min(item.ts, now())); x.endBy = user.id; } });
+  }
   db[col].unshift(item);
   db[col].sort((a, b) => b.ts - a.ts);
   db[col] = db[col].slice(0, 2000);
@@ -566,10 +573,39 @@ function addBaby(col, b, user) {
   const n = db.settings.babyName;
   const msg = col === 'feeds' ? `${n} ha mangiato${item.amount ? ` ${item.amount} ${item.unit}` : ''} (${item.kind})`
     : col === 'meds' ? `${n}: dato ${item.name}${item.dose ? ` ${item.dose} ${item.unit}` : ''}`
+    : col === 'sleeps' ? (item.end ? `${n}: pisolino di ${durTxt(item.end - item.ts)}` : `${n} si è addormentata 😴`)
     : `${n}: cambio pannolino (${item.kind})`;
   push(to.id, { kind: 'baby', tag: 'baby-' + col, title: 'AGGIORNAMENTO · ' + n.toUpperCase(), body: `${msg} — registrato da ${user.name}`, silent: true });
   return item;
 }
+// fine pisolino (sveglia)
+function endSleep(user, ts) {
+  const s = openSleep();
+  if (!s) return null;
+  s.end = Math.max(s.ts + 60000, Number(ts) || now());
+  s.endBy = user.id;
+  persist();
+  const n = db.settings.babyName;
+  push(other(user.id).id, { kind: 'baby', tag: 'baby-sleeps', title: 'AGGIORNAMENTO · ' + n.toUpperCase(), body: `${n} si è svegliata: ha dormito ${durTxt(s.end - s.ts)} — registrato da ${user.name}`, silent: true });
+  return s;
+}
+app.post('/api/sleep/end', auth, (req, res) => {
+  const s = endSleep(req.user, (req.body || {}).ts);
+  if (!s) return res.status(409).json({ error: 'Non sta dormendo' });
+  res.json(s);
+});
+app.patch('/api/baby/sleeps/:id', auth, (req, res) => {
+  const s = db.sleeps.find(x => x.id === req.params.id);
+  if (!s) return res.status(404).end();
+  const b = req.body || {};
+  if (b.ts) s.ts = Number(b.ts);
+  if ('end' in b) s.end = b.end ? Math.max(s.ts + 60000, Number(b.end)) : null;
+  if ('notes' in b) s.notes = clampStr(b.notes, 200);
+  if (!s.end && db.sleeps.some(x => x !== s && !x.end)) return res.status(409).json({ error: 'C’è già un pisolino in corso' });
+  db.sleeps.sort((a, b) => b.ts - a.ts);
+  persist();
+  res.json(s);
+});
 app.post('/api/baby/:kind', auth, (req, res) => {
   const col = babyCollections[req.params.kind];
   if (!col) return res.status(404).end();
@@ -577,9 +613,24 @@ app.post('/api/baby/:kind', auth, (req, res) => {
 });
 
 // ---------------------------------------------------------------- azioni rapide (Comandi iPhone, widget, Siri)
+// a=nanna (avvia/chiude pisolino) | a=dorme | a=sveglia
 // /api/quick?k=CHIAVE&a=latte&ml=120 | a=seno&lato=sx | a=pappa | a=med&med=<id o nome>[&dose=2,5] | a=pannolino&tipo=cacca | a=stato
 const TZ = process.env.TZ || 'Europe/Rome';
 const hhmm = ts => new Date(ts).toLocaleTimeString('it-IT', { hour: '2-digit', minute: '2-digit', timeZone: TZ });
+function durTxt(ms) {
+  const m = Math.max(1, Math.round(ms / 60000));
+  if (m < 60) return `${m} min`;
+  const h = Math.floor(m / 60), r = m % 60;
+  return `${h} h${r ? ` ${r} min` : ''}`;
+}
+function sleepStatus() {
+  const s = db.sleeps[0];
+  if (!s) return '';
+  if (!s.end) return `Dorme da ${durTxt(now() - s.ts)} (dalle ${hhmm(s.ts)})`;
+  const t0 = todayStart();
+  const tot = db.sleeps.filter(x => x.end && x.end > t0).reduce((a, x) => a + x.end - Math.max(x.ts, t0), 0);
+  return `Sveglia da ${durTxt(now() - s.end)} (ultimo pisolino ${durTxt(s.end - s.ts)})` + (tot ? `\nOggi ha dormito ${durTxt(tot)}` : '');
+}
 function agoTxt(ts) {
   const m = Math.round((now() - ts) / 60000);
   if (m < 1) return 'adesso';
@@ -606,6 +657,7 @@ function babyStatus() {
     `Oggi: ${today.length} ${today.length === 1 ? "pasto" : "pasti"}${ml ? `, ${ml} ml` : ''}`,
     ...db.medTypes.map(medStatus),
     d ? `Pannolino: ${agoTxt(d.ts)} (${d.kind})` : '',
+    sleepStatus(),
   ].filter(Boolean).join('\n');
 }
 app.all('/api/quick', (req, res) => {
@@ -616,6 +668,19 @@ app.all('/api/quick', (req, res) => {
   const a = String(q.a || '').toLowerCase();
   const say = t => res.type('text').send(t);
   if (a === 'stato') return say(babyStatus());
+  if (['nanna', 'pisolino', 'dorme', 'sveglia', 'sveglio'].includes(a)) {
+    const n = db.settings.babyName, open = openSleep();
+    const wantEnd = a.startsWith('svegli') || (a !== 'dorme' && open);
+    if (wantEnd) {
+      if (!open) return say(`${n} risulta già sveglia. Tocca "Nanna" quando si addormenta.`);
+      const s = endSleep(user);
+      return say(`☀ ${n} sveglia alle ${hhmm(s.end)}\nHa dormito ${durTxt(s.end - s.ts)} (dalle ${hhmm(s.ts)})`);
+    }
+    if (open) return say(`${n} sta già dormendo da ${durTxt(now() - open.ts)}.`);
+    const prev = db.sleeps.find(x => x.end);
+    const it = addBaby('sleeps', {}, user);
+    return say(`😴 ${n} dorme dalle ${hhmm(it.ts)}` + (prev ? `\nEra sveglia da ${durTxt(it.ts - prev.end)}` : ''));
+  }
   const map = { latte: 'feeds', biberon: 'feeds', seno: 'feeds', pappa: 'feeds', med: 'meds', medicina: 'meds', pannolino: 'diapers' };
   const col = map[a];
   if (!col) return res.status(400).type('text').send('Azione sconosciuta');

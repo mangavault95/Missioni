@@ -570,6 +570,11 @@ function viewBaby() {
   const today = S.feeds.filter(f => f.ts >= startOfDay(now));
   const todayMl = today.reduce((s, f) => s + (f.unit === 'ml' ? f.amount : 0), 0);
   const lastDiaper = S.diapers[0];
+  const sleeps = S.sleeps || [];
+  const sl = sleeps[0], sleeping = sl && !sl.end;
+  const t0 = startOfDay(now);
+  const sleptToday = sleeps.filter(x => (x.end || now) > t0).reduce((a, x) => a + (x.end || now) - Math.max(x.ts, t0), 0);
+  const napsToday = sleeps.filter(x => x.ts >= t0).length;
   const fh = lastFeed ? (now - lastFeed.ts) / 3600000 : null;
   const feedCls = fh == null ? '' : fh < 2.5 ? 'ok' : fh < 3.5 ? 'warn' : 'bad';
   const medRows = S.medTypes.map(mt => {
@@ -590,9 +595,14 @@ function viewBaby() {
       <div class="tile ${feedCls}"><div class="k">Ultimo pasto</div><div class="v">${lastFeed ? ago(lastFeed.ts) : '—'}</div>
         <div class="s">${lastFeed ? `${fmtTime(lastFeed.ts)} · ${feedDesc(lastFeed)}` : 'Nessun pasto registrato'}</div></div>
       <div class="tile"><div class="k">Oggi</div><div class="v">${today.length} ${today.length === 1 ? "pasto" : "pasti"}</div><div class="s">${todayMl ? `${todayMl} ml in totale` : '&nbsp;'}</div></div>
+      <div class="tile wide sleep ${sleeping ? 'on' : ''}"><div class="k">${sleeping ? 'Sta dormendo' : 'Sveglia da'}</div>
+        <div class="v">${sl ? dur(now - (sleeping ? sl.ts : sl.end)) : '—'}</div>
+        <div class="s">${!sl ? 'Nessun pisolino registrato' : sleeping ? `Dalle ${fmtTime(sl.ts)}${sleeps[1]?.end ? ` · era sveglia da ${dur(sl.ts - sleeps[1].end)}` : ''}` : `Ultimo pisolino ${dur(sl.end - sl.ts)} (${fmtTime(sl.ts)}–${fmtTime(sl.end)})`}${sleptToday ? ` · oggi ${dur(sleptToday)} in ${napsToday || 1} ${napsToday === 1 || !napsToday ? 'pisolino' : 'pisolini'}` : ''}</div>
+        <button class="btn ${sleeping ? 'primary' : 'ghost'} sm sleepbtn" data-act="${sleeping ? 'sleepEnd' : 'sleepStart'}">${sleeping ? `${ICONS.sun} Si è svegliata` : `${ICONS.moon} Inizia pisolino`}</button></div>
       <div class="tile wide"><div class="k">Ultimo pannolino</div><div class="v" style="font-size:22px">${lastDiaper ? `${ago(lastDiaper.ts)} · ${esc(lastDiaper.kind)}` : '—'}</div></div>
     </div>
     <div class="quick">
+      <button data-act="sheet" data-type="sleep">${ICONS.moon}Nanna</button>
       <button data-act="sheet" data-type="feed">${ICONS.bimba}Pasto</button>
       <button data-act="sheet" data-type="med">${ICONS.pill}Medicina</button>
       <button data-act="sheet" data-type="diaper">${ICONS.drop}Pannolino</button>
@@ -634,7 +644,8 @@ function quickSection() {
     ${row('Seno ' + (q.lato === 'sx' ? 'sinistro' : q.lato === 'dx' ? 'destro' : 'entrambi'), 'Allattamento', { a: 'seno', lato: q.lato }, `<div style="height:8px"></div>${seg('qa.lato', [['sx', 'Sx'], ['dx', 'Dx'], ['entrambi', 'Entrambi']], q.lato)}`)}
     ${S.medTypes.map(mt => row(esc(mt.name), `${mt.dose ? `${esc(mt.dose)} ${esc(mt.unit)} · ` : ''}${mt.intervalH ? `avvisa se prima di ${mt.intervalH} h` : 'medicina'}`, { a: 'med', med: mt.id })).join('')}
     ${row('Pannolino ' + q.tipo, 'Cambio', { a: 'pannolino', tipo: q.tipo }, `<div style="height:8px"></div>${seg('qa.tipo', [['pipì', 'Pipì'], ['cacca', 'Cacca'], ['entrambi', 'Entrambi']], q.tipo)}`)}
-    ${row('Stato ' + esc(n), 'Ultimo pasto, medicine, pannolino', { a: 'stato' })}
+    ${row('Nanna / Sveglia', 'Un tocco avvia il pisolino, il successivo lo chiude', { a: 'nanna' })}
+    ${row('Stato ' + esc(n), 'Ultimo pasto, medicine, pannolino, nanna', { a: 'stato' })}
     <div style="height:6px"></div><button class="btn ghost sm" style="width:100%" data-act="testQuick">Prova "Stato ${esc(n)}"</button>`;
 }
 function feedDesc(f) {
@@ -647,13 +658,20 @@ function babyLog() {
     ...S.feeds.map(x => ({ ...x, col: 'feeds', ic: 'bimba', t: 'Pasto · ' + feedDesc(x) })),
     ...S.meds.map(x => ({ ...x, col: 'meds', ic: 'pill', t: `${esc(x.name)}${x.dose ? ` · ${esc(x.dose)} ${esc(x.unit)}` : ''}` })),
     ...S.diapers.map(x => ({ ...x, col: 'diapers', ic: 'drop', t: 'Pannolino · ' + esc(x.kind) })),
+    ...(S.sleeps || []).map((x, i, arr) => {
+      const prev = arr.slice(i + 1).find(y => y.end);
+      return { ...x, col: 'sleeps', ic: 'moon', edit: true,
+        t: x.end ? `Pisolino · ${dur(x.end - x.ts)}` : `Pisolino in corso · ${dur(Date.now() - x.ts)}`,
+        range: `${fmtTime(x.ts)}–${x.end ? fmtTime(x.end) : 'adesso'}`,
+        extra: prev ? `sveglia prima: ${dur(x.ts - prev.end)}` : '' };
+    }),
   ].filter(x => x.ts > Date.now() - (ui.logAll ? 30 : 3) * 86400000).sort((a, b) => b.ts - a.ts);
   if (!items.length) return '<div class="muted">Ancora niente. Usa i pulsanti qui sopra.</div>';
   let out = '', lastDay = '';
   for (const it of items) {
     const dk = dayKey(it.ts);
     if (dk !== lastDay) { out += `<div class="dayhead">${fmtDay(it.ts)}</div>`; lastDay = dk; }
-    out += `<div class="li"><span class="ic">${ICONS[it.ic]}</span><div class="t"><b>${it.t}</b><small>${fmtTime(it.ts)} · ${esc(user(it.by).name)}${it.notes ? ' · ' + esc(it.notes) : ''}</small></div>
+    out += `<div class="li" ${it.edit ? `data-act="editSleep" data-id="${it.id}"` : ''}><span class="ic">${ICONS[it.ic]}</span><div class="t"><b>${it.t}</b><small>${it.range || fmtTime(it.ts)} · ${esc(user(it.by).name)}${it.extra ? ' · ' + it.extra : ''}${it.notes ? ' · ' + esc(it.notes) : ''}</small></div>
       <button class="del" data-act="delBaby" data-col="${it.col}" data-id="${it.id}">${ICONS.trash}</button></div>`;
   }
   return `<div class="list">${out}</div>${ui.logAll ? '' : '<div style="height:8px"></div><button class="btn ghost sm" style="width:100%" data-act="logAll">Mostra ultimi 30 giorni</button>'}`;
@@ -803,6 +821,19 @@ const SHEETS = {
       <div class="label">Quando</div><input class="input" type="datetime-local" data-bind="sheet.data.time" value="${d.time}">
       <div class="label">Note <small>opzionale</small></div><input class="input" data-bind="sheet.data.notes" value="${esc(d.notes || '')}">
       <div style="height:14px"></div><button class="btn primary" data-act="saveBaby" data-col="meds">${ICONS.check} Registra medicina</button>`,
+  },
+  sleep: {
+    title: d => d.id ? 'Modifica pisolino' : 'Pisolino',
+    body: d => `
+      ${!d.id && !d.manual ? `
+        <button class="btn primary" data-act="${d.open ? 'sleepEnd' : 'sleepStart'}">${d.open ? `${ICONS.sun} Si è svegliata adesso` : `${ICONS.moon} Si è addormentata adesso`}</button>
+        <div class="note">${d.open ? `Dorme dalle ${fmtTime(d.open.ts)} (${dur(Date.now() - d.open.ts)}).` : 'Il timer parte ora: quando si sveglia tocca "Si è svegliata".'}</div>
+        <button class="btn ghost sm" style="width:100%;margin-top:10px" data-act="sleepManual">Inserisci orari a mano (pisolino già finito)</button>` : `
+        <div class="row"><div><div class="label">Inizio</div><input class="input" type="datetime-local" data-bind="sheet.data.start" value="${d.start}"></div></div>
+        <div class="row"><div><div class="label">Fine <small>vuoto = dorme ancora</small></div><input class="input" type="datetime-local" data-bind="sheet.data.end" value="${d.end || ''}"></div></div>
+        <div class="label">Note <small>opzionale</small></div><input class="input" data-bind="sheet.data.notes" value="${esc(d.notes || '')}">
+        <div style="height:14px"></div><button class="btn primary" data-act="saveSleep">${ICONS.check} Salva</button>
+        ${d.id ? `<div style="height:8px"></div><button class="btn ghost sm" style="width:100%" data-act="delBaby" data-col="sleeps" data-id="${d.id}">${ICONS.trash} Elimina</button>` : ''}`}`,
   },
   diaper: {
     title: () => 'Pannolino',
@@ -1078,6 +1109,7 @@ const A = {
     if (d.type === 'feed') { const l = S.feeds[0]; openSheet('feed', { kind: l?.kind || 'biberon', amount: l?.amount || 120, unit: 'ml', side: '', minutes: 0, food: '', time: t, notes: '' }); }
     else if (d.type === 'med') { const mt = S.medTypes.find(x => x.id === d.med) || S.medTypes[0]; openSheet('med', medData(mt, t)); }
     else if (d.type === 'diaper') openSheet('diaper', { kind: 'pipì', time: t, notes: '' });
+    else if (d.type === 'sleep') openSheet('sleep', { open: (S.sleeps || []).find(x => !x.end) || null });
     else if (d.type === 'medtype') openSheet('medtype', { name: '', dose: '', unit: 'ml', intervalH: 6 });
     else if (d.type === 'transfer') openSheet('transfer', { amount: 500, note: '' });
     else if (d.type === 'reward') openSheet('reward', { title: '', price: 3000 });
@@ -1094,7 +1126,33 @@ const A = {
     toast('REGISTRATO', { feeds: 'Pasto', meds: 'Medicina', diapers: 'Pannolino' }[d.col] + ' · ' + fmtTime(x.ts));
     closeSheet(); await refresh(); renderPanel(true);
   },
-  async delBaby(d) { if (!confirm('Eliminare questa voce?')) return; await api('DELETE', `/api/baby/${d.col}/${d.id}`); await refresh(); },
+  async delBaby(d) { if (!confirm('Eliminare questa voce?')) return; await api('DELETE', `/api/baby/${d.col}/${d.id}`); if (ui.sheet) closeSheet(); await refresh(); },
+  async sleepStart() {
+    const prev = (S.sleeps || []).find(x => x.end);
+    await api('POST', '/api/baby/sleeps', { ts: Date.now() });
+    toast('BUONA NANNA', `Pisolino iniziato alle ${fmtTime(Date.now())}${prev ? ` · era sveglia da ${dur(Date.now() - prev.end)}` : ''}`);
+    if (ui.sheet) closeSheet(); await refresh(); renderPanel(true);
+  },
+  async sleepEnd() {
+    const s = await api('POST', '/api/sleep/end', { ts: Date.now() });
+    toast('SVEGLIA!', `Ha dormito ${dur(s.end - s.ts)} (${fmtTime(s.ts)}–${fmtTime(s.end)})`);
+    if (ui.sheet) closeSheet(); await refresh(); renderPanel(true);
+  },
+  sleepManual() { const t = Date.now(); ui.sheet.data = { manual: true, start: toLocalInput(t - 3600000), end: toLocalInput(t), notes: '' }; renderSheet(); },
+  editSleep(d, ev) {
+    if (ev?.target?.closest('.del')) return;
+    const x = S.sleeps.find(y => y.id === d.id); if (!x) return;
+    openSheet('sleep', { id: x.id, start: toLocalInput(x.ts), end: x.end ? toLocalInput(x.end) : '', notes: x.notes || '' });
+  },
+  async saveSleep() {
+    const d = ui.sheet.data, ts = fromLocalInput(d.start), end = fromLocalInput(d.end);
+    if (!ts) return toast('MANCA L’INIZIO', '', 'err');
+    if (end && end <= ts) return toast('ORARI NON VALIDI', 'La fine deve essere dopo l’inizio', 'err');
+    if (d.id) await api('PATCH', '/api/baby/sleeps/' + d.id, { ts, end: end || null, notes: d.notes });
+    else await api('POST', '/api/baby/sleeps', { ts, end, notes: d.notes });
+    toast('SALVATO', end ? `Pisolino di ${dur(end - ts)}` : 'Pisolino in corso');
+    closeSheet(); await refresh(); renderPanel(true);
+  },
   logAll() { ui.logAll = true; renderPanel(true); },
   async saveMedType() {
     const d = ui.sheet.data;

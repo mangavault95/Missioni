@@ -245,7 +245,12 @@ svg { width: 1em; height: 1em; display: block; }
 .tile.ok { border-left-color: var(--green); }
 .tile.warn { border-left-color: var(--yellow); }
 .tile.bad { border-left-color: var(--red); }
-.quick { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin: 12px 0 4px; }
+.tile.sleep { border-left-color: #b48cff; position: relative; }
+.tile.sleep.on { border-left-color: #7ad3f0; background: linear-gradient(90deg, rgba(122,211,240,.12), var(--bg3) 70%); }
+.tile.sleep .sleepbtn { width: auto; margin-top: 10px; }
+.tile.sleep .sleepbtn svg { width: 16px; height: 16px; }
+.li[data-act="editSleep"] { cursor: pointer; }
+.quick { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin: 12px 0 4px; }
 .quick button { background: var(--field); height: 70px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; font-family: var(--cond); font-weight: 700; font-size: 14px; letter-spacing: .05em; text-transform: uppercase; }
 .quick button svg { width: 24px; height: 24px; color: var(--pink); }
 .quick button:active { background: var(--pink); color: #15162d; }
