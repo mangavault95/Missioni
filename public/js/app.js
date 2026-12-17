@@ -110,7 +110,7 @@ async function showLogin(msg) {
       <div class="label">Nome della bimba</div>
       <input class="input" data-bind="setup.baby" placeholder="Es. Sofia">
       <div class="label">PIN condiviso <small>lo userete entrambi per entrare</small></div>
-      <input class="input pin" data-bind="setup.pin" inputmode="numeric" type="password" maxlength="12" placeholder="••••">
+      <input class="input pin" data-bind="setup.pin" inputmode="numeric" type="password" maxlength="12" placeholder="••••••">
       <div style="height:18px"></div>
       <button class="btn primary" data-act="doSetup">Inizia la partita</button>
     </div></div>`;
@@ -157,16 +157,22 @@ function startApp() {
   }
 }
 
-function connectStream() {
-  es?.close();
-  es = new EventSource('/api/stream?token=' + token);
+// lo stream live si apre con un biglietto monouso (il token vero non va mai nell'URL)
+let streamTimer = null;
+async function connectStream() {
+  clearTimeout(streamTimer); es?.close(); es = null;
+  if (!token) return;
+  let t;
+  try { t = (await api('POST', '/api/stream-ticket')).ticket; } catch { if (token) streamTimer = setTimeout(connectStream, 8000); return; }
+  es = new EventSource('/api/stream?t=' + encodeURIComponent(t));
   es.onmessage = e => {
     const msg = JSON.parse(e.data);
     if (msg.type === 'sync' && msg.version !== S.version) refresh().catch(() => {});
     if (msg.type === 'notify') onNotify(msg);
+    if (msg.type === 'vault' && !VX.isOpen() && ui.tab === 'archivio') vaultEnter().catch(() => {});
     if (msg.type === 'vault' && msg.by !== S.me && VX.isOpen()) { clearTimeout(es._vt); es._vt = setTimeout(() => loadDocs().then(() => { if (ui.tab === 'archivio' && !ui.sheet) renderPanel(true); }).catch(() => {}), 800); }
   };
-  es.onerror = () => { es.close(); setTimeout(connectStream, 4000); };
+  es.onerror = () => { es?.close(); clearTimeout(streamTimer); streamTimer = setTimeout(connectStream, 4000); };
 }
 document.addEventListener('visibilitychange', () => { if (!document.hidden && S && token) refresh().catch(() => {}); });
 
@@ -189,6 +195,7 @@ function openUrl(url) {
 
 // =====================================================================  render principale
 function applyState() {
+  if (S.pinWeak && !ui.sheet && localStorage.pinNag !== todayStr()) { localStorage.pinNag = todayStr(); setTimeout(() => { if (!ui.sheet) openSheet('pin', { old: '', p1: '', p2: '', weak: true }); }, 1200); }
   renderTopbar();
   const editing = ui.view === 'form' || ui.sheet || document.activeElement?.matches('input,textarea,select');
   if (!editing) renderPanel(true);
@@ -656,9 +663,9 @@ function quickSection() {
     <div style="height:6px"></div><button class="btn ghost sm" style="width:100%" data-act="testQuick">Prova "Stato ${esc(n)}"</button>`;
 }
 function feedDesc(f) {
-  if (f.kind === 'seno') return `seno${f.side ? ' ' + f.side : ''}${f.minutes ? ` · ${f.minutes} min` : ''}`;
-  if (f.kind === 'pappa') return `pappa${f.food ? ': ' + esc(f.food) : ''}${f.amount ? ` · ${f.amount} ${f.unit}` : ''}`;
-  return `${f.kind}${f.amount ? ` · ${f.amount} ${f.unit}` : ''}`;
+  if (f.kind === 'seno') return `seno${f.side ? ' ' + esc(f.side) : ''}${f.minutes ? ` · ${Number(f.minutes)} min` : ''}`;
+  if (f.kind === 'pappa') return `pappa${f.food ? ': ' + esc(f.food) : ''}${f.amount ? ` · ${Number(f.amount)} ${esc(f.unit)}` : ''}`;
+  return `${esc(f.kind)}${f.amount ? ` · ${Number(f.amount)} ${esc(f.unit)}` : ''}`;
 }
 function logSummary() {
   const t0 = startOfDay(Date.now());
@@ -706,7 +713,7 @@ const fmtSize = n => n < 1024 ? n + ' B' : n < 1048576 ? Math.round(n / 1024) + 
 const fmtDate = s => { if (!s) return ''; const [y, m, d] = s.split('-'); return `${+d} ${MESI[+m - 1].slice(0, 3).toLowerCase()} ${y}`; };
 const isoDay = t => { const d = new Date(t); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
 const todayStr = () => isoDay(Date.now());
-const LOG_TXT = { setup: 'ha creato l’archivio', unlock: 'ha aperto l’archivio', fail: 'tentativo con frase errata', add: 'ha aggiunto', edit: 'ha modificato', delete: 'ha eliminato', open: 'ha visualizzato', pass: 'ha cambiato la frase segreta', rec: 'ha rigenerato il codice di recupero', device: 'ha attivato Face ID su', undevice: 'ha disattivato Face ID su un dispositivo', reset: 'ha azzerato l’archivio', folders: 'ha riorganizzato le cartelle', move: 'ha spostato o rinominato documenti' };
+const LOG_TXT = { setup: 'ha creato l’archivio', unlock: 'ha aperto l’archivio', fail: 'tentativo con frase errata', add: 'ha aggiunto', edit: 'ha modificato', delete: 'ha eliminato', open: 'ha visualizzato', pass: 'ha cambiato la frase segreta', rec: 'ha rigenerato il codice di recupero', device: 'ha attivato Face ID su', undevice: 'ha disattivato Face ID su un dispositivo', reset: 'ha azzerato l’archivio', trash: 'ha spostato nel cestino', restore: 'ha ripristinato dal cestino', resetreq: 'ha chiesto di azzerare l’archivio (tra 72 ore)', resetcancel: 'ha annullato l’azzeramento', folders: 'ha riorganizzato le cartelle', move: 'ha spostato o rinominato documenti' };
 const OCRABLE = m => m.mime === 'application/pdf' || (m.mime || '').startsWith('image/');
 
 // ------------------------------------------------ cartelle (nomi e struttura cifrati)
@@ -745,7 +752,11 @@ async function loadDocs() {
   }
   const folders = [];
   for (const f of r.folders || []) { try { folders.push({ id: f.id, by: f.by, ts: f.ts, ...(await VX.decFolder(f.meta, f.id)) }); } catch {} }
-  VS.docs = out; VS.folders = folders; VS.log = r.log; VS.usage = r.usage;
+  const trash = [];
+  for (const d of r.trash || []) { try { trash.push({ ...d, m: await VX.decMeta(d.meta, d.id) }); } catch { trash.push({ ...d, m: { title: '⚠ Documento illeggibile' }, bad: true }); } }
+  const ftrash = [];
+  for (const f of r.ftrash || []) { try { ftrash.push({ id: f.id, del: f.del, delBy: f.delBy, ...(await VX.decFolder(f.meta, f.id)) }); } catch {} }
+  VS.docs = out; VS.folders = folders; VS.trash = trash; VS.ftrash = ftrash; VS.log = r.log; VS.usage = r.usage;
   if (VS.cur && !fById(VS.cur)) VS.cur = '';
   loadIndexes();
 }
@@ -783,7 +794,7 @@ const ixStatusHtml = () => VS.ixq ? `<span class="spin"></span> Lettura del test
 function lockVault(msg) {
   const was = VX.isOpen();
   if (VS.vtoken) fetch('/api/vault/lock', { method: 'POST', headers: { Authorization: 'Bearer ' + token, 'X-Vault': VS.vtoken } }).catch(() => {});
-  VX.closeMaster(); VS.vtoken = null; VS.docs = null; VS.folders = []; VS.log = []; VS.sel = null; VS.q = ''; closeViewer();
+  VX.closeMaster(); VS.vtoken = null; VS.docs = null; VS.folders = []; VS.trash = []; VS.ftrash = []; VS.trashView = false; VS.log = []; VS.sel = null; VS.q = ''; closeViewer();
   if (ui.sheet?.type?.startsWith('v') && ui.sheet.type !== 'vrec' && ui.sheet.type !== 'vreset') closeSheet();
   if (ui.tab === 'archivio') renderPanel(true);
   if (was && msg) toast('ARCHIVIO BLOCCATO', msg);
@@ -794,8 +805,14 @@ async function afterUnlock(kek, r) {
   await loadDocs();
 }
 
+function resetBanner() {
+  const r = VS.info?.resetAt; if (!r) return '';
+  return `<div class="card" style="border-color:#ff5c7a;margin-bottom:12px"><b style="color:#ff8fa3">${ICONS.bell} Azzeramento programmato</b>
+    <div class="note" style="margin-top:6px">${esc(user(VS.info.resetBy).name || 'Qualcuno')} ha chiesto di eliminare tutto l'archivio. Avverrà il <b>${fmtWhen(r)}</b>. Se non siete stati voi, annullate e cambiate il PIN.</div>
+    <button class="btn primary" style="margin-top:8px" data-act="vResetCancel">Annulla l'azzeramento</button></div>`;
+}
 function viewArchive() {
-  const head = `${headRow()}<div class="eyebrow">Cassaforte di famiglia</div><div class="h1">Archivio</div>`;
+  const head = `${headRow()}<div class="eyebrow">Cassaforte di famiglia</div><div class="h1">Archivio</div>${resetBanner()}`;
   if (!VS.info) { setTimeout(vaultEnter); return head + '<div class="muted">Caricamento…</div>'; }
   if (!VS.info.setup) return head + `
     <div class="vhero">${ICONS.shield}<div><b>Bollette, buste paga, preventivi, assicurazioni…</b>
@@ -844,7 +861,19 @@ function viewArchive() {
     <div style="height:10px"></div><button class="btn ghost" data-act="vLock">${ICONS.lock} Blocca ora</button>
     ${VS.sel ? '<div style="height:70px"></div>' : ''}`;
 }
+function trashHtml() {
+  const T = VS.trash || [], F = VS.ftrash || [];
+  const left = t => Math.max(0, 30 - Math.floor((Date.now() - t) / 86400000));
+  return `<div class="vfhead"><button class="vback" data-act="vTrash" data-on="">${ICONS.back}</button><b>Cestino</b>${T.length || F.length ? '<button class="btn sm ghost" data-act="vTrashEmpty">Svuota</button>' : ''}</div>
+    <div class="note" style="margin-top:0">Gli elementi eliminati restano qui 30 giorni, poi vengono cancellati per sempre.</div>
+    ${!T.length && !F.length ? '<div class="empty"><div class="big">Cestino vuoto</div></div>' : `<div class="list">
+    ${F.map(f => `<div class="li vrow"><span class="ic">${ICONS.folder}</span><div class="t"><b>${esc(f.name)}</b><small>cartella · eliminata da ${esc(user(f.delBy).name || '?')} ${fmtDay(f.del)} · ancora ${left(f.del)} gg</small></div>
+      <button class="btn sm ghost" data-act="vRestore" data-kind="folder" data-id="${esc(f.id)}">Ripristina</button></div>`).join('')}
+    ${T.map(d => `<div class="li vrow"><span class="ic">${ICONS.file}</span><div class="t"><b>${esc(d.m.title || 'Senza titolo')}</b><small>eliminato da ${esc(user(d.delBy).name || '?')} ${fmtDay(d.del)} · ancora ${left(d.del)} gg · ${fmtSize(d.m.size || d.size)}</small></div>
+      <button class="btn sm ghost" data-act="vRestore" data-kind="doc" data-id="${esc(d.id)}">Ripristina</button><button class="vdots" data-act="vPurge" data-id="${esc(d.id)}">${ICONS.trash}</button></div>`).join('')}</div>`}`;
+}
 function vlistHtml() {
+  if (VS.trashView) return trashHtml();
   if (VS.q.trim()) return vaultSearch();
   const docs = VS.docs || [], atRoot = !VS.cur, cur = fById(VS.cur);
   const soon = atRoot ? docs.filter(d => d.m.due && new Date(d.m.due) - Date.now() < 30 * 86400000) : [];
@@ -887,11 +916,13 @@ function vaultList() {
   const fs = subFolders(VS.cur), ds = sortDocs(docsIn(VS.cur));
   if (!fs.length && !ds.length) {
     if (!VS.cur && !VS.folders.length) return `<div class="empty"><div class="big">Archivio vuoto</div>Scansiona il primo documento, carica file o cartelle, oppure parti da qualche cartella pronta.</div>
-      <button class="btn ghost" data-act="vSuggested">${ICONS.folderPlus} Crea cartelle consigliate</button>`;
+      <button class="btn ghost" data-act="vSuggested">${ICONS.folderPlus} Crea cartelle consigliate</button>${trashRow((VS.trash || []).length + (VS.ftrash || []).length)}`;
     return `<div class="empty"><div class="big">Cartella vuota</div>Scansiona o carica qui, oppure sposta dentro dei documenti.</div>`;
   }
-  return `<div class="list">${fs.map(f => folderRow(f)).join('')}${ds.map(d => docRow(d)).join('')}</div>`;
+  const nt = (VS.trash || []).length + (VS.ftrash || []).length;
+  return `<div class="list">${fs.map(f => folderRow(f)).join('')}${ds.map(d => docRow(d)).join('')}</div>${trashRow(nt)}`;
 }
+const trashRow = nt => !VS.cur && nt && !VS.sel ? `<div class="list" style="margin-top:10px"><div class="li vrow" data-act="vTrash" data-on="1"><span class="ic">${ICONS.trash}</span><div class="t"><b>Cestino</b><small>${nt} ${nt === 1 ? 'elemento' : 'elementi'} · recuperabili per 30 giorni</small></div></div></div>` : '';
 const hl = (s, toks) => { let h = esc(s); for (const t of toks) if (t) h = h.replace(new RegExp(`(${t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')})`, 'ig'), '<mark>$1</mark>'); return h; };
 function snippet(text, toks) {
   if (!text) return '';
@@ -970,8 +1001,8 @@ async function deleteItems(items, keepContent) {
   await vaultBatch({ delDocs: [...delDocs], delFolders: [...delFolders] });
   const freed = VS.docs.filter(d => delDocs.has(d.id)).reduce((a, d) => a + (d.size || 0), 0);
   VS.docs = VS.docs.filter(d => !delDocs.has(d.id)); VS.folders = VS.folders.filter(f => !delFolders.has(f.id));
-  if (VS.usage) VS.usage.used -= freed;
   if (VS.cur && !fById(VS.cur)) VS.cur = '';
+  void freed; loadDocs().then(() => renderPanel(true)).catch(() => {});
   return { docs: delDocs.size, folders: delFolders.size };
 }
 
@@ -1008,6 +1039,7 @@ async function openViewer(id, showText) {
   fillViewerText(d);
   if (showText) A.vViewTab({ t: 'txt' });
   try {
+    if (d.m.fid && d.m.fid !== d.fileId) throw new Error('il file non corrisponde a questo documento (possibile manomissione)');
     const bytes = await VX.decBytes(await vaultApi('GET', '/api/vault/blob/' + d.fileId), 'file:' + d.fileId);
     if (VS.view?.id !== id) return;
     VS.view.bytes = bytes;
@@ -1044,7 +1076,7 @@ async function storeDoc({ bytes, name, mime, meta, text, onStep }) {
   onStep?.(`Invio ${fmtSize(ct.length)}…`);
   await vaultApi('POST', '/api/vault/blob/' + fileId, ct, true);
   if (VS.usage) VS.usage.used += ct.length;
-  const m = { title: name, cat: 'altro', date: todayStr(), amount: '', due: '', notes: '', folder: VS.cur || '', ...meta, name, mime, size: bytes.length };
+  const m = { title: name, cat: 'altro', date: todayStr(), amount: '', due: '', notes: '', folder: VS.cur || '', ...meta, name, mime, size: bytes.length, fid: fileId };
   if (text === undefined) text = await VX.extractText(bytes, mime, name, { ocrPages: 0 });
   const ix = text && text.trim() ? await VX.encIndex(text, id) : OCRABLE(m) ? undefined : '-';
   const doc = await vaultApi('POST', '/api/vault/docs', { id, fileId, meta: await VX.encMeta(m, id), ...(ix ? { ix } : {}) });
@@ -1271,7 +1303,9 @@ function viewProfile() {
     <div style="height:8px"></div><button class="btn ghost sm" style="width:100%" data-act="saveFamily">Salva</button>
 
     <div class="h2">Sicurezza</div>
-    <div class="switch"><div class="t">PIN di casa<small>Usate almeno 6 cifre. Dopo 5 tentativi sbagliati l'accesso si blocca e vi arriva un avviso.</small></div><button class="btn sm ghost" data-act="pinOpen">Cambia</button></div>
+    ${S.pinWeak ? `<div class="note" style="color:#ff8fa3;margin-top:0"><b>PIN troppo corto.</b> Cambialo con uno di almeno 6 cifre.</div>` : ''}
+    <div class="switch"><div class="t">PIN di casa<small>Almeno 6 cifre. Dopo pochi tentativi sbagliati l'accesso si blocca e vi arriva un avviso.</small></div><button class="btn sm ${S.pinWeak ? 'primary' : 'ghost'}" data-act="pinOpen">Cambia</button></div>
+    <div class="switch"><div class="t">Dispositivi connessi<small>Vedi dove siete entrati e scollega quelli che non riconosci</small></div><button class="btn sm ghost" data-act="sessOpen">Vedi</button></div>
     <div class="switch"><div class="t">Altri dispositivi<small>Chiude le sessioni aperte su tutti gli altri telefoni e browser</small></div><button class="btn sm ghost" data-act="logoutOthers">Disconnetti</button></div>
 
     <div class="h2">Installa l'app</div>
@@ -1341,8 +1375,9 @@ const SHEETS = {
     title: () => 'Elimina archivio',
     body: d => `
       <div class="note" style="margin-top:0;color:#ff8fa3"><b>Tutti i documenti verranno cancellati per sempre.</b> Usalo solo se avete perso frase e codice di recupero, o se volete ricominciare da zero.</div>
+      <div class="note">${VX.isOpen() ? 'L’archivio è aperto: l’eliminazione è immediata.' : 'Per sicurezza, senza la frase l’eliminazione parte <b>dopo 72 ore</b>: entrambi riceverete un avviso e potrete annullarla. Così chi scoprisse il PIN non può distruggere i vostri documenti.'}</div>
       <div class="label">PIN dell'app per confermare</div><input class="input pin" type="password" inputmode="numeric" maxlength="12" data-bind="sheet.data.pin" autocomplete="off">
-      <div style="height:10px"></div><button class="btn danger" data-act="vReset">${ICONS.trash} Elimina tutto</button>`,
+      <div style="height:10px"></div><button class="btn danger" data-act="vReset">${ICONS.trash} ${VX.isOpen() ? 'Elimina tutto' : 'Programma l’eliminazione'}</button>`,
   },
   vpass: {
     title: () => 'Cambia frase segreta',
@@ -1464,14 +1499,23 @@ const SHEETS = {
       const what = [docs.length ? `${docs.length} ${docs.length === 1 ? 'documento' : 'documenti'}` : '', folders.length ? `${folders.length} ${folders.length === 1 ? 'cartella' : 'cartelle'}` : ''].filter(Boolean).join(' e ');
       return `<div class="note" style="margin-top:0">Stai eliminando <b>${what}</b>.${inside.docs || inside.folders ? ` Dentro ${folders.length === 1 ? 'la cartella' : 'le cartelle'} ci sono <b>${inside.docs} documenti</b>${inside.folders ? ` e ${inside.folders} sottocartelle` : ''}.` : ''}</div>
         ${folders.length && (inside.docs || inside.folders) ? `<button class="btn ghost" data-act="vDelDo" data-keep="1">${ICONS.folder} Elimina solo ${folders.length === 1 ? 'la cartella' : 'le cartelle'}, sposta il contenuto un livello sopra</button><div style="height:8px"></div>` : ''}
-        <button class="btn danger" data-act="vDelDo">${ICONS.trash} Elimina ${inside.docs || inside.folders ? 'tutto, contenuto compreso' : 'definitivamente'}</button>
-        <div class="note">I documenti eliminati non si possono recuperare.</div>`;
+        <button class="btn danger" data-act="vDelDo">${ICONS.trash} Sposta nel cestino${inside.docs || inside.folders ? ', contenuto compreso' : ''}</button>
+        <div class="note">Resta nel <b>Cestino</b> per 30 giorni: da lì potete ripristinarlo.</div>`;
     },
+  },
+  sessions: {
+    title: () => 'Dispositivi connessi',
+    body: d => !d.list ? '<div class="muted">Caricamento…</div>' : `
+      <div class="note" style="margin-top:0">Ogni accesso con il PIN crea una sessione. Se ne vedi una che non riconosci, scollegala e cambia subito il PIN.</div>
+      <div class="list">${d.list.map(x => `<div class="li"><span class="av" style="background:${esc(user(x.u).color || '#f27ebd')}">${esc(user(x.u).initial || '?')}</span>
+        <div class="t"><b>${esc(x.ua)}${x.current ? ' · <span style="color:var(--green)">questo</span>' : ''}</b><small>${esc(user(x.u).name || '?')} · entrato ${fmtDay(x.c)} · attivo ${ago(x.l)}${x.ip ? ' · ' + esc(x.ip) : ''}</small></div>
+        ${x.current ? '' : `<button class="btn sm ghost" data-act="sessDrop" data-id="${esc(x.id)}">Scollega</button>`}</div>`).join('')}</div>`,
   },
   pin: {
     title: () => 'Cambia PIN',
     body: d => `
-      <div class="note" style="margin-top:0">Il PIN è condiviso: cambiandolo, anche ${esc(partner().name)} dovrà usare quello nuovo e tutti gli altri dispositivi verranno disconnessi.</div>
+      ${d.weak ? `<div class="note" style="margin-top:0;color:#ff8fa3"><b>Il PIN di casa è troppo corto.</b> Con 4 cifre ci sono solo 10.000 combinazioni: sceglietene uno di almeno 6 cifre (1 milione di combinazioni).</div>` : ''}
+      <div class="note" style="${d.weak ? '' : 'margin-top:0'}">Il PIN è condiviso: cambiandolo, anche ${esc(partner().name)} dovrà usare quello nuovo e tutti gli altri dispositivi verranno disconnessi.</div>
       <div class="label">PIN attuale</div><input class="input pin" type="password" inputmode="numeric" maxlength="12" data-bind="sheet.data.old" autocomplete="off">
       <div class="label">Nuovo PIN <small>da 6 a 12 cifre</small></div><input class="input pin" type="password" inputmode="numeric" maxlength="12" data-bind="sheet.data.p1" autocomplete="off">
       <div class="label">Ripeti nuovo PIN</div><input class="input pin" type="password" inputmode="numeric" maxlength="12" data-bind="sheet.data.p2" autocomplete="off">
@@ -1624,6 +1668,7 @@ const A = {
   // login / setup
   async doSetup() {
     const s = ui.setup;
+    if (!/^\d{6,12}$/.test(s.pin || '')) return toast('PIN NON VALIDO', 'Scegli un PIN di 6-12 cifre', 'err');
     await api('POST', '/api/setup', { household: s.household, babyName: s.baby, pin: s.pin, players: [{ name: s.p1, pronoun: s.p1p }, { name: s.p2, pronoun: s.p2p }] });
     ui.login = { pin: s.pin };
     const st = await fetch('/api/status').then(r => r.json());
@@ -1942,13 +1987,49 @@ const A = {
       toast('ARCHIVIO APERTO', 'Ora imposta una nuova frase da "Cambia frase"');
     } catch (e) { d.busy = ''; renderSheet(); }
   },
+  vTrash(d) { VS.trashView = !!d.on; VS.sel = null; renderPanel(true); },
+  async vRestore(d) {
+    // ripristina anche le cartelle madri eliminate (e, per una cartella, il suo contenuto eliminato)
+    const folders = new Set(), docs = new Set();
+    const addChain = fid => { let guard = 0; while (fid && !fById(fid) && guard++ < 50) { const f = VS.ftrash.find(x => x.id === fid); if (!f) break; folders.add(f.id); fid = f.parent; } };
+    if (d.kind === 'doc') { docs.add(d.id); addChain(VS.trash.find(x => x.id === d.id)?.m.folder); }
+    else {
+      addChain(d.id);
+      // insieme alla cartella torna solo ciò che è stato eliminato con lei (stesso momento)
+      const at = VS.ftrash.find(x => x.id === d.id)?.del || 0, same = t => Math.abs((t || 0) - at) < 120000;
+      const sub = new Set([d.id]); let grew = true;
+      while (grew) { grew = false; for (const f of VS.ftrash) if (!sub.has(f.id) && sub.has(f.parent) && same(f.del)) { sub.add(f.id); grew = true; } }
+      sub.forEach(id => folders.add(id));
+      for (const x of VS.trash) if (sub.has(x.m.folder) && same(x.del)) docs.add(x.id);
+    }
+    const r = await vaultApi('POST', '/api/vault/restore', { docs: [...docs], folders: [...folders] });
+    await loadDocs(); renderPanel(true);
+    toast('RIPRISTINATO', `${r.docs} documenti${r.folders ? `, ${r.folders} cartelle` : ''}`);
+  },
+  async vPurge(d) {
+    if (!confirm('Eliminare per sempre questo documento? Non si potrà più recuperare.')) return;
+    await vaultApi('POST', '/api/vault/purge', { docs: [d.id] });
+    await loadDocs(); renderPanel(true);
+  },
+  async vTrashEmpty() {
+    if (!confirm('Svuotare il cestino? I documenti verranno eliminati per sempre.')) return;
+    const r = await vaultApi('POST', '/api/vault/purge', { all: true });
+    await loadDocs(); renderPanel(true); toast('CESTINO SVUOTATO', `${r.deleted} documenti eliminati`);
+  },
   vResetOpen() { openSheet('vreset', { pin: '' }); },
   vLock() { lockVault('Chiuso'); },
   async vReset() {
-    if (!confirm('Eliminare per sempre tutti i documenti dell’archivio?')) return;
-    await api('POST', '/api/vault/reset', { pin: ui.sheet.data.pin });
-    VX.closeMaster(); VS.vtoken = null; VS.docs = null; VS.folders = []; localStorage.removeItem('vaultDev');
-    closeSheet(); await vaultEnter(); toast('ARCHIVIO ELIMINATO', '');
+    const open = VX.isOpen();
+    if (!confirm(open ? 'Eliminare subito e per sempre tutti i documenti dell’archivio?' : 'Programmare l’eliminazione dell’archivio tra 72 ore?')) return;
+    const r = await fetch('/api/vault/reset', { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token, ...(VS.vtoken ? { 'X-Vault': VS.vtoken } : {}) }, body: JSON.stringify({ pin: ui.sheet.data.pin }) });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) return toast('ERRORE', j.error || 'Errore', 'err');
+    if (j.done) { VX.closeMaster(); VS.vtoken = null; VS.docs = null; VS.folders = []; localStorage.removeItem('vaultDev'); closeSheet(); await vaultEnter(); return toast('ARCHIVIO ELIMINATO', ''); }
+    closeSheet(); await vaultEnter(); toast('AZZERAMENTO PROGRAMMATO', 'Tra 72 ore. Potete annullarlo fino ad allora.');
+  },
+  async vResetCancel() {
+    await api('POST', '/api/vault/reset/cancel');
+    await vaultEnter(); toast('ANNULLATO', 'L’archivio non verrà eliminato');
   },
   vOpen(d) { if (ui.sheet) closeSheet(); openViewer(d.id); },
   vOpenText(d) { closeSheet(); openViewer(d.id, true); },
@@ -2101,7 +2182,8 @@ const A = {
   async vShare(d) {
     const doc = VS.docs.find(x => x.id === d.id), bytes = VS.view?.bytes;
     if (!doc || !bytes) return toast('ATTENDI', 'Il documento si sta ancora decifrando');
-    const name = doc.m.name || 'documento', file = new File([bytes], name, { type: doc.m.mime || 'application/octet-stream' });
+    const active = /html|svg|xml|javascript/i.test(doc.m.mime || '') || /\.(html?|svg|xhtml|xml|js|mjs)$/i.test(doc.m.name || '');
+    const name = doc.m.name || 'documento', file = new File([bytes], name, { type: active ? 'application/octet-stream' : (doc.m.mime || 'application/octet-stream') });
     if (navigator.canShare?.({ files: [file] })) { try { await navigator.share({ files: [file] }); } catch {} return; }
     const url = URL.createObjectURL(file), a = document.createElement('a'); a.href = url; a.download = name; document.body.appendChild(a); a.click(); a.remove();
     setTimeout(() => URL.revokeObjectURL(url), 30000);
@@ -2150,12 +2232,19 @@ const A = {
 
   // sicurezza app
   pinOpen() { openSheet('pin', { old: '', p1: '', p2: '' }); },
+  async sessOpen() { openSheet('sessions', {}); const list = await api('GET', '/api/sessions'); if (ui.sheet?.type === 'sessions') { ui.sheet.data.list = list; renderSheet(); } },
+  async sessDrop(d) {
+    if (!confirm('Scollegare questo dispositivo? Dovrà rientrare con il PIN.')) return;
+    await api('DELETE', '/api/sessions/' + d.id);
+    toast('SCOLLEGATO', 'Se non lo riconosci, cambia anche il PIN');
+    A.sessOpen();
+  },
   async savePin() {
     const d = ui.sheet.data;
     if (!/^\d{6,12}$/.test(d.p1 || '')) return toast('PIN NON VALIDO', 'Da 6 a 12 cifre', 'err');
     if (d.p1 !== d.p2) return toast('I PIN NON COINCIDONO', '', 'err');
     await api('POST', '/api/pin', { oldPin: d.old, newPin: d.p1 });
-    closeSheet(); toast('PIN CAMBIATO', 'Gli altri dispositivi sono stati disconnessi');
+    S.pinWeak = false; closeSheet(); toast('PIN CAMBIATO', 'Gli altri dispositivi sono stati disconnessi');
   },
   async logoutOthers() {
     if (!confirm('Disconnettere tutti gli altri telefoni e browser (anche quelli di ' + partner().name + ')?')) return;

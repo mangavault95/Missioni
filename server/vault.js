@@ -12,6 +12,8 @@ const MAX_FILE = 40 * 1024 * 1024;
 const CAP = (Number(process.env.VAULT_MAX_MB) || 400) * 1024 * 1024;
 const IDLE = 10 * 60 * 1000;      // la sessione dell'archivio scade dopo 10 min senza attività
 const ABS = 2 * 60 * 60 * 1000;   // e comunque dopo 2 ore
+const TRASH_DAYS = 30;            // i documenti eliminati restano nel cestino 30 giorni
+const RESET_DELAY = 72 * 3600000; // azzeramento senza frase: parte dopo 72 ore (annullabile)
 
 const b64 = (s, max = 4096) => typeof s === 'string' && s.length > 0 && s.length <= max && B64.test(s);
 const scrypt = (key, salt) => crypto.scryptSync(Buffer.from(key, 'base64'), salt, 32, { N: 16384, r: 8, p: 1 });
@@ -26,7 +28,7 @@ function authOk(rec, authKey) {
 const kdfOk = k => k && b64(k.salt, 100) && Number.isInteger(k.iter) && k.iter >= 100000 && k.iter <= 5000000;
 
 module.exports = function mountVault(app, ctx) {
-  const { auth, persist: persistDb, push, other, store, limited, fail, succeed, waitMsg, checkPin, broadcast } = ctx;
+  const { auth, persist: persistDb, push, other, store, limited, fail, succeed, waitMsg, checkPin, broadcast, ipOf } = ctx;
   // ogni modifica all'archivio avvisa l'altro telefono (solo "è cambiato qualcosa", niente contenuti)
   const persist = by => { persistDb(); if (by) { broadcast({ type: 'vault', by }); } };
   const ixOk = x => x === undefined || x === '-' || b64(x, 600000);
@@ -37,6 +39,8 @@ module.exports = function mountVault(app, ctx) {
     const d = db();
     if (!d.vault) d.vault = { setup: false, docs: [], devices: [], log: [] };
     if (!d.vault.folders) d.vault.folders = [];
+    if (!d.vault.trash) d.vault.trash = [];     // documenti nel cestino {...doc, del, delBy}
+    if (!d.vault.ftrash) d.vault.ftrash = [];   // cartelle nel cestino
     return d.vault;
   };
   const sessions = new Map(); // hash(vtoken) -> {u, exp, abs}
@@ -60,7 +64,18 @@ module.exports = function mountVault(app, ctx) {
     next();
   }
   setInterval(() => { for (const [k, s] of sessions) if (s.exp < now() || s.abs < now()) sessions.delete(k); }, 60000).unref();
-  const used = () => V().docs.reduce((a, d) => a + (d.size || 0), 0) + [...pending.values()].reduce((a, p) => a + p.size, 0);
+  const used = () => V().docs.reduce((a, d) => a + (d.size || 0), 0) + V().trash.reduce((a, d) => a + (d.size || 0), 0) + [...pending.values()].reduce((a, p) => a + p.size, 0);
+  // eliminare = spostare nel cestino (recuperabile per 30 giorni)
+  function toTrash(docIds, folderIds, u) {
+    const v = V(), ds = new Set(docIds), fs = new Set(folderIds);
+    const movedD = v.docs.filter(d => ds.has(d.id)), movedF = v.folders.filter(f => fs.has(f.id));
+    v.docs = v.docs.filter(d => !ds.has(d.id)); v.folders = v.folders.filter(f => !fs.has(f.id));
+    v.trash.unshift(...movedD.map(d => ({ ...d, del: now(), delBy: u })));
+    v.ftrash.unshift(...movedF.map(f => ({ ...f, del: now(), delBy: u })));
+    if (movedD.length >= 10) push(other(u).id, { kind: 'security', tag: 'sec-vault-del', title: 'ARCHIVIO', body: `${db().users.find(x => x.id === u)?.name} ha spostato ${movedD.length} documenti nel cestino. Restano recuperabili per ${TRASH_DAYS} giorni.` });
+    return { docs: movedD.length, folders: movedF.length };
+  }
+  async function purgeDocs(list) { for (const d of list) await store.delBlob(d.fileId).catch(() => {}); }
   const notifyBoth = body => { for (const u of db().users) push(u.id, { kind: 'security', tag: 'sec-vault', title: 'ARCHIVIO · SICUREZZA', body }); };
 
   // ------------------------------------------------ stato pubblico (niente di segreto)
@@ -71,7 +86,8 @@ module.exports = function mountVault(app, ctx) {
       kdf: v.setup ? v.kdf : null,
       rec: v.setup && v.rec ? { salt: v.rec.salt, iter: v.rec.iter } : null,
       devices: (v.devices || []).filter(d => d.userId === req.userId).map(d => ({ id: d.id, name: d.name, credId: d.credId, prfSalt: d.prfSalt, created: d.created })),
-      wait: limited('vault:' + req.userId) || limited('vaultip:' + req.ip),
+      wait: limited('vault:' + req.userId) || limited('vaultip:' + ipOf(req)),
+      resetAt: v.resetAt || null, resetBy: v.resetBy || null,
     });
   });
 
@@ -97,21 +113,22 @@ module.exports = function mountVault(app, ctx) {
   app.post('/api/vault/unlock', auth, (req, res) => {
     const v = V(), b = req.body || {};
     if (!v.setup) return res.status(400).json({ error: 'Archivio non creato' });
-    const wait = limited('vault:' + req.userId) || limited('vaultip:' + req.ip);
+    const ip = ipOf(req);
+    const wait = limited('vault:' + req.userId) || limited('vaultip:' + ip);
     if (wait) return res.status(429).json({ error: `Troppi tentativi sbagliati. Riprova tra ${waitMsg(wait)}.`, wait });
     let rec, wrapped, dev;
     if (b.method === 'rec') { rec = v.rec.auth; wrapped = v.rec.wrapped; }
     else if (b.method === 'dev') { dev = v.devices.find(d => d.id === b.devId && d.userId === req.userId); rec = dev?.auth; wrapped = dev?.wrapped; }
     else { rec = v.auth; wrapped = v.wrapped; }
     if (!authOk(rec, b.authKey)) {
-      const n = fail('vault:' + req.userId, 60); fail('vaultip:' + req.ip, 60);
+      const n = fail('vault:' + req.userId, 60); fail('vaultip:' + ip, 60);
       log(req.userId, 'fail', b.method || 'pass');
       persist();
-      if (n === 3 || n === 6 || n >= 10) notifyBoth(`${n} tentativi sbagliati di aprire l'archivio dall'account di ${req.user.name}.`);
+      if (n >= 3) notifyBoth(`${n} tentativi sbagliati di aprire l'archivio dall'account di ${req.user.name} (da ${ip}).`);
       const left = limited('vault:' + req.userId);
       return res.status(401).json({ error: left ? `Frase errata. Archivio bloccato per ${waitMsg(left)}.` : 'Frase errata', wait: left });
     }
-    succeed('vault:' + req.userId); succeed('vaultip:' + req.ip);
+    succeed('vault:' + req.userId); succeed('vaultip:' + ip);
     if (dev) dev.lastUsed = now();
     log(req.userId, 'unlock', b.method || 'pass');
     persist();
@@ -122,12 +139,12 @@ module.exports = function mountVault(app, ctx) {
   // ------------------------------------------------ documenti
   app.get('/api/vault/docs', auth, vauth, (req, res) => {
     const v = V();
-    res.json({ docs: v.docs, folders: v.folders, log: v.log.slice(0, 100), usage: { used: used(), cap: CAP } });
+    res.json({ docs: v.docs, folders: v.folders, trash: v.trash, ftrash: v.ftrash, log: v.log.slice(0, 100), usage: { used: used(), cap: CAP } });
   });
   app.post('/api/vault/blob/:id', auth, vauth, express.raw({ type: 'application/octet-stream', limit: MAX_FILE }), async (req, res) => {
     const id = req.params.id;
     if (!HEX32.test(id) || !Buffer.isBuffer(req.body) || req.body.length < 29) return res.status(400).json({ error: 'File non valido' });
-    if (pending.has(id) || V().docs.some(d => d.fileId === id)) return res.status(409).json({ error: 'Già presente' });
+    if (pending.has(id) || V().docs.some(d => d.fileId === id) || V().trash.some(d => d.fileId === id)) return res.status(409).json({ error: 'Già presente' });
     if (used() + req.body.length > CAP) return res.status(413).json({ error: 'Spazio dell’archivio esaurito' });
     try { await store.putBlob(id, req.body); } catch (e) { console.error('blob', e); return res.status(500).json({ error: 'Salvataggio non riuscito' }); }
     pending.set(id, { size: req.body.length, ts: now(), u: req.userId });
@@ -158,9 +175,8 @@ module.exports = function mountVault(app, ctx) {
   app.delete('/api/vault/docs/:id', auth, vauth, async (req, res) => {
     const v = V(), d = v.docs.find(x => x.id === req.params.id);
     if (!d) return res.status(404).end();
-    v.docs = v.docs.filter(x => x !== d);
-    await store.delBlob(d.fileId).catch(() => {});
-    log(req.userId, 'delete', d.id);
+    toTrash([d.id], [], req.userId);
+    log(req.userId, 'trash', d.id);
     persist(req.userId);
     res.json({ ok: true });
   });
@@ -184,18 +200,38 @@ module.exports = function mountVault(app, ctx) {
       if (x.meta) { d.meta = x.meta; d.updated = now(); edited++; }
       if (x.ix) d.ix = x.ix;
     }
-    const delD = v.docs.filter(d => dD.includes(d.id));
-    for (const d of delD) await store.delBlob(d.fileId).catch(() => {});
-    v.docs = v.docs.filter(d => !dD.includes(d.id));
-    v.folders = v.folders.filter(f => !dF.includes(f.id));
+    const t = toTrash(dD.map(String), dF.map(String), req.userId);
     if (F.length || dF.length) log(req.userId, 'folders', String(F.length + dF.length));
     if (edited) log(req.userId, 'move', String(edited));
-    if (delD.length) log(req.userId, 'delete', delD.length === 1 ? delD[0].id : `${delD.length} documenti`);
+    if (t.docs) log(req.userId, 'trash', `${t.docs} documenti`);
     persist(req.userId);
-    res.json({ ok: true, deleted: delD.length });
+    res.json({ ok: true, deleted: t.docs });
+  });
+  // cestino: ripristina o elimina per sempre
+  app.post('/api/vault/restore', auth, vauth, (req, res) => {
+    const v = V(), b = req.body || {};
+    const ds = new Set(Array.isArray(b.docs) ? b.docs.map(String) : []), fs = new Set(Array.isArray(b.folders) ? b.folders.map(String) : []);
+    const rd = v.trash.filter(d => ds.has(d.id)), rf = v.ftrash.filter(f => fs.has(f.id));
+    v.trash = v.trash.filter(d => !ds.has(d.id)); v.ftrash = v.ftrash.filter(f => !fs.has(f.id));
+    const strip = ({ del, delBy, ...x }) => x;
+    v.docs.unshift(...rd.map(strip)); v.folders.push(...rf.filter(f => !v.folders.some(x => x.id === f.id)).map(strip));
+    if (rd.length || rf.length) log(req.userId, 'restore', String(rd.length + rf.length));
+    persist(req.userId);
+    res.json({ ok: true, docs: rd.length, folders: rf.length });
+  });
+  app.post('/api/vault/purge', auth, vauth, async (req, res) => {
+    const v = V(), b = req.body || {};
+    const ds = new Set(b.all ? v.trash.map(d => d.id) : Array.isArray(b.docs) ? b.docs.map(String) : []);
+    const fs = new Set(b.all ? v.ftrash.map(f => f.id) : Array.isArray(b.folders) ? b.folders.map(String) : []);
+    const gone = v.trash.filter(d => ds.has(d.id));
+    v.trash = v.trash.filter(d => !ds.has(d.id)); v.ftrash = v.ftrash.filter(f => !fs.has(f.id));
+    await purgeDocs(gone);
+    if (gone.length) { log(req.userId, 'delete', `${gone.length} documenti`); if (gone.length >= 5) push(other(req.userId).id, { kind: 'security', tag: 'sec-vault-del', title: 'ARCHIVIO', body: `${req.user.name} ha eliminato per sempre ${gone.length} documenti dal cestino.` }); }
+    persist(req.userId);
+    res.json({ ok: true, deleted: gone.length });
   });
   app.get('/api/vault/blob/:id', auth, vauth, async (req, res) => {
-    const d = V().docs.find(x => x.fileId === req.params.id);
+    const d = V().docs.find(x => x.fileId === req.params.id) || V().trash.find(x => x.fileId === req.params.id);
     if (!d) return res.status(404).end();
     const buf = await store.getBlob(d.fileId).catch(() => null);
     if (!buf) return res.status(404).json({ error: 'File mancante' });
@@ -240,25 +276,62 @@ module.exports = function mountVault(app, ctx) {
     res.json({ ok: true });
   });
 
-  // ------------------------------------------------ azzeramento (frase e codice persi): richiede il PIN di casa
+  // ------------------------------------------------ azzeramento
+  // - con l'archivio aperto (quindi conoscendo la frase): subito
+  // - con il solo PIN (frase e codice persi): parte dopo 72 ore, entrambi vengono avvisati
+  //   e chiunque dei due può annullarlo. Così chi scopre il PIN non può distruggere l'archivio.
+  async function doReset(u, n) {
+    const v = V();
+    await purgeDocs([...v.docs, ...v.trash]);
+    db().vault = { setup: false, docs: [], folders: [], trash: [], ftrash: [], devices: [], log: [{ ts: now(), u, a: 'reset', d: String(n) }] };
+    sessions.clear();
+    persist(u);
+  }
   app.post('/api/vault/reset', auth, async (req, res) => {
     const wait = limited('pin:' + req.userId);
     if (wait) return res.status(429).json({ error: `Troppi tentativi. Riprova tra ${waitMsg(wait)}.` });
     if (!checkPin((req.body || {}).pin)) { fail('pin:' + req.userId); return res.status(401).json({ error: 'PIN errato' }); }
     succeed('pin:' + req.userId);
+    const v = V(), n = v.docs.length + v.trash.length;
+    const s = sessions.get(th(req.headers['x-vault'] || ''));
+    if (s && s.u === req.userId && s.exp > now() && s.abs > now()) {
+      await doReset(req.userId, n);
+      notifyBoth(`${req.user.name} ha azzerato l'archivio documenti (${n} documenti).`);
+      return res.json({ ok: true, done: true });
+    }
+    if (!v.resetAt) {
+      v.resetAt = now() + RESET_DELAY; v.resetBy = req.userId;
+      log(req.userId, 'resetreq');
+      persist(req.userId);
+      notifyBoth(`${req.user.name} ha chiesto di AZZERARE l'archivio (${n} documenti). Avverrà tra 72 ore. Se non siete stati voi, aprite Archivio e premete Annulla.`);
+    }
+    res.json({ ok: true, scheduled: v.resetAt });
+  });
+  app.post('/api/vault/reset/cancel', auth, (req, res) => {
     const v = V();
-    for (const d of v.docs) await store.delBlob(d.fileId).catch(() => {});
-    db().vault = { setup: false, docs: [], folders: [], devices: [], log: [{ ts: now(), u: req.userId, a: 'reset', d: String(v.docs.length) }] };
-    sessions.clear();
-    persist();
-    notifyBoth(`${req.user.name} ha eliminato l'archivio documenti (${v.docs.length} documenti).`);
+    if (v.resetAt) {
+      v.resetAt = null; v.resetBy = null;
+      log(req.userId, 'resetcancel');
+      persist(req.userId);
+      notifyBoth(`${req.user.name} ha annullato l'azzeramento dell'archivio.`);
+    }
     res.json({ ok: true });
   });
+  setInterval(() => {
+    const d = db(); if (!d?.vault?.resetAt || d.vault.resetAt > now()) return;
+    const v = V(), n = v.docs.length + v.trash.length, by = v.resetBy;
+    doReset(by, n).then(() => notifyBoth(`L'archivio documenti è stato azzerato come richiesto 72 ore fa (${n} documenti).`)).catch(e => console.error('reset', e));
+  }, 60000).unref();
 
   // pulizia dei file caricati ma mai collegati a un documento
   async function cleanup() {
     try {
-      const refs = new Set(V().docs.map(d => d.fileId));
+      const v = V(), old = v.trash.filter(d => now() - d.del > TRASH_DAYS * 86400000);
+      if (old.length || v.ftrash.some(f => now() - f.del > TRASH_DAYS * 86400000)) {
+        v.trash = v.trash.filter(d => !old.includes(d)); v.ftrash = v.ftrash.filter(f => now() - f.del <= TRASH_DAYS * 86400000);
+        await purgeDocs(old); persist();
+      }
+      const refs = new Set([...v.docs, ...v.trash].map(d => d.fileId));
       for (const [id, p] of pending) if (now() - p.ts > 3600000) { pending.delete(id); await store.delBlob(id); }
       for (const b of await store.listBlobs()) if (!refs.has(b.id) && !pending.has(b.id) && now() - b.created > 3600000) await store.delBlob(b.id);
     } catch (e) { console.error('vault cleanup', e.message); }

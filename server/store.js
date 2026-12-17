@@ -32,10 +32,26 @@ function pgStore(url) {
   const { Pool } = require('pg');
   const pool = new Pool({
     connectionString: url,
-    ssl: /localhost|127\.0\.0\.1/.test(url) ? false : { rejectUnauthorized: false },
+    // TLS verso il database. Con PG_CA (certificato di Supabase: Project Settings › Database ›
+    // SSL Configuration) il certificato del server viene verificato e nessuno in mezzo può
+    // fingersi il database. Senza, la connessione è comunque cifrata ma non verificata.
+    ssl: /localhost|127\.0\.0\.1/.test(url) ? false
+      : process.env.PG_CA ? { ca: process.env.PG_CA.replace(/\\n/g, '\n'), rejectUnauthorized: true }
+      : { rejectUnauthorized: false },
   });
+  // Supabase espone in automatico le tabelle dello schema "public" via API REST (ruoli anon /
+  // authenticated). Le nostre tabelle non devono essere raggiungibili da lì: RLS attivo senza
+  // regole = nessun accesso, e in più si tolgono i permessi a quei ruoli. Il server usa il
+  // proprietario delle tabelle, che non è soggetto a RLS.
+  const lockDown = `DO $$ BEGIN
+    ALTER TABLE kv ENABLE ROW LEVEL SECURITY;
+    ALTER TABLE blobs ENABLE ROW LEVEL SECURITY;
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon') THEN REVOKE ALL ON TABLE kv, blobs FROM anon; END IF;
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticated') THEN REVOKE ALL ON TABLE kv, blobs FROM authenticated; END IF;
+  END $$`;
   let ready = pool.query('CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v JSONB NOT NULL)')
-    .then(() => pool.query('CREATE TABLE IF NOT EXISTS blobs (id TEXT PRIMARY KEY, data BYTEA NOT NULL, created BIGINT NOT NULL)'));
+    .then(() => pool.query('CREATE TABLE IF NOT EXISTS blobs (id TEXT PRIMARY KEY, data BYTEA NOT NULL, created BIGINT NOT NULL)'))
+    .then(() => pool.query(lockDown).then(() => console.log('database: accesso via API pubblica bloccato (RLS)'), e => console.error('RLS non applicato:', e.message)));
   return {
     kind: 'postgres',
     async load() {

@@ -5,11 +5,46 @@ const IcalExpander = require('ical-expander');
 const pad = n => String(n).padStart(2, '0');
 const dateStr = t => `${t.year}-${pad(t.month)}-${pad(t.day)}`;
 
+const dns = require('dns').promises;
+const net = require('net');
+// niente indirizzi interni (127.x, 10.x, 192.168.x, metadati cloud 169.254.x…): il server
+// non deve diventare un modo per sondare la rete privata
+function privateIp(ip) {
+  if (net.isIPv6(ip)) {
+    const l = ip.toLowerCase();
+    if (l.startsWith('::ffff:')) return privateIp(l.slice(7));
+    return l === '::' || l === '::1' || /^f[cd]/.test(l) || /^fe[89ab]/.test(l) || l.startsWith('ff');
+  }
+  const [a, b] = ip.split('.').map(Number);
+  return a === 0 || a === 10 || a === 127 || a >= 224 || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31)
+    || (a === 192 && b === 168) || (a === 100 && b >= 64 && b <= 127) || (a === 198 && (b === 18 || b === 19));
+}
+async function safeGet(url, max = 5 * 1024 * 1024) {
+  for (let hop = 0; hop < 4; hop++) {
+    const u = new URL(url);
+    if (u.protocol !== 'https:') throw new Error('serve un link https:// o webcal://');
+    if (u.username || u.password) throw new Error('link non valido');
+    const addrs = await dns.lookup(u.hostname, { all: true }).catch(() => []);
+    if (!addrs.length) throw new Error('indirizzo sconosciuto');
+    if (addrs.some(a => privateIp(a.address))) throw new Error('indirizzo non consentito');
+    const r = await fetch(u, { headers: { 'User-Agent': 'Missioni/1.0', Accept: 'text/calendar' }, redirect: 'manual', signal: AbortSignal.timeout(15000) });
+    if ([301, 302, 303, 307, 308].includes(r.status)) { url = new URL(r.headers.get('location') || '', u).href; continue; }
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    if (Number(r.headers.get('content-length')) > max) throw new Error('calendario troppo grande');
+    const reader = r.body.getReader(), parts = []; let size = 0;
+    for (;;) {
+      const { done, value } = await reader.read(); if (done) break;
+      size += value.length; if (size > max) { reader.cancel().catch(() => {}); throw new Error('calendario troppo grande'); }
+      parts.push(value);
+    }
+    return Buffer.concat(parts).toString('utf8');
+  }
+  throw new Error('troppi reindirizzamenti');
+}
+
 async function fetchCalendar(cal) {
   const url = cal.url.trim().replace(/^webcals?:\/\//i, 'https://');
-  const r = await fetch(url, { headers: { 'User-Agent': 'Missioni/1.0', Accept: 'text/calendar' }, redirect: 'follow' });
-  if (!r.ok) throw new Error(`HTTP ${r.status}`);
-  const ics = await r.text();
+  const ics = await safeGet(url);
   if (!ics.includes('BEGIN:VCALENDAR')) throw new Error('il link non è un calendario');
   const exp = new IcalExpander({ ics, maxIterations: 2000, skipInvalidDates: true });
   const from = new Date(Date.now() - 60 * 86400000), to = new Date(Date.now() + 400 * 86400000);

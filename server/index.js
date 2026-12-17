@@ -37,7 +37,8 @@ app.use((req, res, next) => {
   next();
 });
 const jsonSmall = express.json({ limit: '1mb' }), jsonVault = express.json({ limit: '30mb' });
-app.use((req, res, next) => (req.path.startsWith('/api/vault/') ? jsonVault : jsonSmall)(req, res, next));
+// l'archivio accetta corpi grandi, ma solo da chi è già autenticato (niente DoS da anonimi)
+app.use((req, res, next) => req.path.startsWith('/api/vault/') ? auth(req, res, () => jsonVault(req, res, next)) : jsonSmall(req, res, next));
 
 // ---------------------------------------------------------------- stato
 let db = null;
@@ -91,42 +92,84 @@ function hashPin(pin) {
 }
 function checkPin(pin) {
   const h = db.pinHash || '';
+  if (typeof pin !== 'string' && typeof pin !== 'number') return false;
+  if (String(pin).length > 64) return false;
   if (h.startsWith('s2:')) {
     const [, salt, hex] = h.split(':');
     const got = crypto.scryptSync(String(pin), salt, 32, { N: 32768, r: 8, p: 1, maxmem: 64 * 1024 * 1024 });
-    return crypto.timingSafeEqual(got, Buffer.from(hex, 'hex'));
+    const ok = crypto.timingSafeEqual(got, Buffer.from(hex, 'hex'));
+    if (ok && db.pinWeak !== String(pin).length < 6) { db.pinWeak = String(pin).length < 6; persist(); }
+    return ok;
   }
   const ok = crypto.timingSafeEqual(Buffer.from(legacyPin(pin)), Buffer.from(h.padEnd(64, '0').slice(0, 64)));
   if (ok) { db.pinHash = hashPin(pin); persist(); }
   return ok;
 }
-// limitatore tentativi: per chiave (IP o utente) + contatore globale
-const limiter = new Map(); // key -> {n, until}
-function limited(key) { const l = limiter.get(key); return l && l.until > now() ? Math.ceil((l.until - now()) / 1000) : 0; }
+// salvataggio senza avvisare i telefoni (contatori di sicurezza, ultimo uso dei token…)
+let quietTimer = null;
+function persistQuiet() {
+  clearTimeout(quietTimer);
+  quietTimer = setTimeout(() => store.save(db).catch(e => console.error('save error', e)), 400);
+}
+// limitatore tentativi: per chiave (IP, utente o globale). È SALVATO nel database, quindi
+// sopravvive ai riavvii (Render gratuito si spegne e riaccende spesso). Un contatore si azzera
+// solo dopo 24 ore senza errori, non quando qualcun altro entra con il PIN giusto.
+const sec = () => (db.sec = db.sec || { lim: {}, alerts: {} });
+const DAY = 86400000;
+function limRec(key) {
+  const L = sec().lim, l = L[key];
+  if (l && l.until < now() && now() - l.last > DAY) { delete L[key]; return null; }
+  return l || null;
+}
+function limited(key) { const l = limRec(key); return l && l.until > now() ? Math.ceil((l.until - now()) / 1000) : 0; }
 function fail(key, base = 30, cap = 24 * 3600) {
-  const l = limiter.get(key) || { n: 0, until: 0 };
-  l.n++;
+  const L = sec().lim;
+  const l = limRec(key) || { n: 0, until: 0, last: 0 };
+  l.n++; l.last = now();
   if (l.n >= 5) l.until = now() + Math.min(base * 2 ** (l.n - 5), cap) * 1000;
-  limiter.set(key, l);
+  L[key] = l;
+  const keys = Object.keys(L);
+  if (keys.length > 500) keys.sort((a, b) => L[a].last - L[b].last).slice(0, keys.length - 500).forEach(k => delete L[k]);
+  persistQuiet();
   return l.n;
 }
-const succeed = key => limiter.delete(key);
+const succeed = key => { if (sec().lim[key]) { delete sec().lim[key]; persistQuiet(); } };
+// avvisi di sicurezza a entrambi, al massimo uno all'ora per tipo
+function secAlert(kind, body, force) {
+  const A = sec().alerts;
+  if (!force && A[kind] && now() - A[kind] < 3600000) return;
+  A[kind] = now(); persistQuiet();
+  for (const u of db.users) push(u.id, { kind: 'security', tag: 'sec-' + kind, title: 'SICUREZZA', body });
+}
+// indirizzo del client (Render passa quello vero in X-Forwarded-For)
+const ipOf = req => String(req.ip || '').replace(/^::ffff:/, '');
+function deviceOf(ua = '') {
+  const os = /iPhone/.test(ua) ? 'iPhone' : /iPad/.test(ua) ? 'iPad' : /Android/.test(ua) ? 'Android' : /Macintosh/.test(ua) ? 'Mac' : /Windows/.test(ua) ? 'Windows' : /Linux/.test(ua) ? 'Linux' : 'dispositivo';
+  const br = /CriOS|Chrome\//.test(ua) && !/Edg/.test(ua) ? 'Chrome' : /FxiOS|Firefox/.test(ua) ? 'Firefox' : /Edg/.test(ua) ? 'Edge' : /Safari/.test(ua) ? 'Safari' : '';
+  return br ? `${os} · ${br}` : os;
+}
 const waitMsg = s => s > 90 ? `${Math.ceil(s / 60)} minuti` : `${s} secondi`;
 // token di sessione: nel database solo l'hash, scadono dopo 90 giorni di inattività
 const tokHash = t => crypto.createHash('sha256').update(String(t)).digest('hex');
 const TOKEN_IDLE = 90 * 86400000;
-function newToken(userId) {
+function newToken(userId, req) {
   const t = crypto.randomBytes(32).toString('hex');
-  db.tokens[tokHash(t)] = { u: userId, c: now(), l: now() };
+  db.tokens[tokHash(t)] = { id: uid(), u: userId, c: now(), l: now(), ua: deviceOf(req?.headers['user-agent']), ip: req ? ipOf(req) : '' };
   return t;
 }
-function tokenUser(t) {
-  if (!t) return null;
+function tokenUser(t, req) {
+  if (!t || typeof t !== 'string') return null;
   const k = tokHash(t), v = db.tokens[k];
   if (!v) return null;
   if (now() - v.l > TOKEN_IDLE) { delete db.tokens[k]; persist(); return null; }
-  if (now() - v.l > 86400000) { v.l = now(); persist(); }
+  if (now() - v.l > 3600000) { v.l = now(); if (req) v.ip = ipOf(req); persistQuiet(); }
   return v.u;
+}
+const bearer = req => (req.headers.authorization || '').replace(/^Bearer /, '');
+// revoca token: chiude anche lo stream live di quel dispositivo
+function dropToken(k) {
+  delete db.tokens[k];
+  for (const c of clients) if (c.th === k) { try { c.res.end(); } catch {} clients.delete(c); }
 }
 
 // ---------------------------------------------------------------- SSE
@@ -163,8 +206,9 @@ const other = id => db.users.find(u => u.id !== id);
 const money = n => '$' + Math.round(n).toLocaleString('it-IT');
 
 function auth(req, res, next) {
-  const t = (req.headers.authorization || '').replace('Bearer ', '') || req.query.token;
-  const userId = tokenUser(t);
+  if (req.userId) return next(); // già verificato (rotte dell'archivio)
+  // solo intestazione Authorization: mai token negli URL (finirebbero nei log)
+  const userId = tokenUser(bearer(req), req);
   if (!userId || !userById(userId)) return res.status(401).json({ error: 'non autorizzato' });
   req.userId = userId;
   req.user = userById(userId);
@@ -179,8 +223,8 @@ function shortcutKey(userId) {
 const EPHEMERAL = !!process.env.RENDER && !process.env.DATABASE_URL;
 
 function publicState(userId) {
-  const { pinHash, tokens, vapid, pushSubs, shortcutKeys, vault, ...rest } = db;
-  return { ...rest, vaultSetup: !!vault?.setup, extEvents: Object.values(extEvents).flat(), me: userId, pushKey: db.vapid.publicKey, hasPush: (pushSubs[userId] || []).length > 0, shortcutKey: shortcutKey(userId), ephemeral: EPHEMERAL };
+  const { pinHash, tokens, vapid, pushSubs, shortcutKeys, vault, sec: _sec, pinWeak, ...rest } = db;
+  return { ...rest, pinWeak: !!pinWeak, vaultSetup: !!vault?.setup, extEvents: Object.values(extEvents).flat(), me: userId, pushKey: db.vapid.publicKey, hasPush: (pushSubs[userId] || []).length > 0, shortcutKey: shortcutKey(userId), ephemeral: EPHEMERAL };
 }
 
 function tx(userId, amount, label, ref) {
@@ -190,6 +234,7 @@ function tx(userId, amount, label, ref) {
   db.transactions = db.transactions.slice(0, 500);
 }
 
+const COLOR = /^#[0-9a-fA-F]{3,8}$/;
 const clampStr = (s, n = 200) => (s == null ? '' : String(s)).slice(0, n);
 function cleanPlace(p) {
   if (!p || typeof p.lat !== 'number' || typeof p.lng !== 'number') return null;
@@ -215,7 +260,7 @@ app.get('/api/status', (req, res) => {
 app.post('/api/setup', (req, res) => {
   if (db.setup) return res.status(400).json({ error: 'già configurato' });
   const { pin, players, household, babyName } = req.body || {};
-  if (!pin || String(pin).length < 4) return res.status(400).json({ error: 'PIN di almeno 4 cifre' });
+  if (!/^\d{6,12}$/.test(String(pin || ''))) return res.status(400).json({ error: 'PIN di 6-12 cifre' });
   if (!Array.isArray(players) || players.length !== 2 || players.some(p => !p.name)) return res.status(400).json({ error: 'servono due giocatori' });
   const colors = ['#f27ebd', '#f27ebd'];
   db.users = players.map((p, i) => ({
@@ -244,31 +289,49 @@ app.post('/api/login', (req, res) => {
   const { pin, userId } = req.body || {};
   if (!db.setup) return res.status(400).json({ error: 'non configurato' });
   if (!userById(userId)) return res.status(400).json({ error: 'giocatore sconosciuto' });
-  const wait = limited('ip:' + req.ip) || limited('login');
+  const ip = ipOf(req);
+  const wait = limited('ip:' + ip) || limited('login');
   if (wait) return res.status(429).json({ error: `Troppi tentativi. Riprova tra ${waitMsg(wait)}.` });
   if (!checkPin(pin)) {
-    fail('ip:' + req.ip);
-    const g = fail('login', 60, 15 * 60); // blocco globale breve: nessuno può chiudervi fuori a lungo
-    if (g === 5 || g === 10) for (const u of db.users) push(u.id, { kind: 'security', tag: 'sec-login', title: 'SICUREZZA', body: `${g} tentativi di accesso con PIN errato. Se non siete stati voi, cambiate il PIN in Profilo.` });
+    fail('ip:' + ip);
+    // contatore globale: non si azzera con un accesso riuscito, solo dopo 24 ore senza errori
+    const g = fail('login', 60, 30 * 60);
+    if (g >= 3) secAlert('login', `${g} tentativi di accesso con PIN errato nelle ultime ore (ultimo da ${ip}). Se non siete stati voi, cambiate subito il PIN in Profilo › Sicurezza.`, g === 3);
     return res.status(401).json({ error: 'PIN errato' });
   }
-  succeed('ip:' + req.ip); succeed('login');
-  const token = newToken(userId);
+  succeed('ip:' + ip);
+  const token = newToken(userId, req);
   persist();
+  const u = userById(userId);
+  for (const x of db.users) push(x.id, { kind: 'security', tag: 'sec-newlogin', title: 'NUOVO ACCESSO', body: `${u.name} è entrato da ${deviceOf(req.headers['user-agent'])} (${ip}). Se non siete stati voi: Profilo › Sicurezza › Dispositivi.` });
   res.json({ token });
 });
 
 app.post('/api/logout', auth, (req, res) => {
-  const t = (req.headers.authorization || '').replace('Bearer ', '');
-  delete db.tokens[tokHash(t)];
+  dropToken(tokHash(bearer(req)));
   persist();
+  res.json({ ok: true });
+});
+// dispositivi connessi (di entrambi): si può scollegare qualsiasi sessione
+app.get('/api/sessions', auth, (req, res) => {
+  const mine = tokHash(bearer(req));
+  res.json(Object.entries(db.tokens).map(([k, v]) => ({ id: v.id, u: v.u, c: v.c, l: v.l, ua: v.ua || 'dispositivo', ip: v.ip || '', current: k === mine }))
+    .sort((a, b) => b.l - a.l));
+});
+app.delete('/api/sessions/:id', auth, (req, res) => {
+  const e = Object.entries(db.tokens).find(([, v]) => v.id === req.params.id);
+  if (!e) return res.status(404).json({ error: 'Sessione non trovata' });
+  const [k, v] = e;
+  dropToken(k);
+  persist();
+  if (v.u !== req.userId) push(v.u, { kind: 'security', tag: 'sec-revoke', title: 'SICUREZZA', body: `${req.user.name} ha scollegato un tuo dispositivo (${v.ua || 'dispositivo'}).` });
   res.json({ ok: true });
 });
 // esci da tutti gli altri dispositivi
 app.post('/api/logout-others', auth, (req, res) => {
-  const k = tokHash((req.headers.authorization || '').replace('Bearer ', ''));
+  const k = tokHash(bearer(req));
   let n = 0;
-  for (const key of Object.keys(db.tokens)) if (key !== k) { delete db.tokens[key]; n++; }
+  for (const key of Object.keys(db.tokens)) if (key !== k) { dropToken(key); n++; }
   persist();
   res.json({ ok: true, n });
 });
@@ -280,9 +343,9 @@ app.post('/api/pin', auth, (req, res) => {
   if (!checkPin(oldPin)) { fail('pin:' + req.userId); return res.status(401).json({ error: 'PIN attuale errato' }); }
   if (!/^\d{6,12}$/.test(String(newPin || ''))) return res.status(400).json({ error: 'Il nuovo PIN deve avere da 6 a 12 cifre' });
   succeed('pin:' + req.userId);
-  db.pinHash = hashPin(newPin);
-  const k = tokHash((req.headers.authorization || '').replace('Bearer ', ''));
-  for (const key of Object.keys(db.tokens)) if (key !== k) delete db.tokens[key];
+  db.pinHash = hashPin(newPin); db.pinWeak = false;
+  const k = tokHash(bearer(req));
+  for (const key of Object.keys(db.tokens)) if (key !== k) dropToken(key);
   persist();
   push(other(req.userId).id, { kind: 'security', tag: 'sec-pin', title: 'SICUREZZA', body: `${req.user.name} ha cambiato il PIN di casa. Accedi di nuovo con quello nuovo.` });
   res.json({ ok: true });
@@ -290,11 +353,24 @@ app.post('/api/pin', auth, (req, res) => {
 
 app.get('/api/state', auth, (req, res) => res.json(publicState(req.userId)));
 
-app.get('/api/stream', auth, (req, res) => {
+// lo stream live (EventSource) non può mandare intestazioni: si usa un biglietto monouso da 60 secondi
+const tickets = new Map(); // ticket -> {u, th, exp}
+setInterval(() => { for (const [k, t] of tickets) if (t.exp < now()) tickets.delete(k); }, 60000).unref();
+app.post('/api/stream-ticket', auth, (req, res) => {
+  if (tickets.size > 200) tickets.clear();
+  const t = crypto.randomBytes(24).toString('hex');
+  tickets.set(t, { u: req.userId, th: tokHash(bearer(req)), exp: now() + 60000 });
+  res.json({ ticket: t });
+});
+app.get('/api/stream', (req, res) => {
+  const tk = tickets.get(String(req.query.t || ''));
+  tickets.delete(String(req.query.t || ''));
+  if (!tk || tk.exp < now() || !db.tokens[tk.th] || !userById(tk.u)) return res.status(401).json({ error: 'non autorizzato' });
+  req.userId = tk.u;
   res.set({ 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive', 'X-Accel-Buffering': 'no' });
   res.flushHeaders();
   res.write(`data: ${JSON.stringify({ type: 'hello', version: db.version })}\n\n`);
-  const c = { res, userId: req.userId };
+  const c = { res, userId: req.userId, th: tk.th };
   clients.add(c);
   req.on('close', () => clients.delete(c));
 });
@@ -316,7 +392,7 @@ app.patch('/api/users/:id', auth, (req, res) => {
   if (!u) return res.status(404).end();
   const b = req.body || {};
   if (b.name) { u.name = clampStr(b.name, 24); u.initial = u.name[0].toUpperCase(); }
-  if (b.color) u.color = clampStr(b.color, 9);
+  if (b.color && COLOR.test(b.color)) u.color = b.color;
   if (b.pronoun) u.pronoun = b.pronoun === 'lei' ? 'lei' : 'lui';
   persist();
   res.json({ ok: true });
@@ -332,8 +408,14 @@ app.post('/api/location', auth, (req, res) => {
 
 // ---------------------------------------------------------------- push
 app.post('/api/push/subscribe', auth, (req, res) => {
-  const sub = req.body;
-  if (!sub || !sub.endpoint) return res.status(400).end();
+  // solo i servizi push veri (Apple, Google, Mozilla, Microsoft): il server non deve chiamare indirizzi arbitrari
+  const b = req.body || {}, k = b.keys || {};
+  let host = '';
+  try { const u = new URL(String(b.endpoint || '')); if (u.protocol === 'https:') host = u.hostname; } catch {}
+  if (!/(^|\.)(push\.apple\.com|fcm\.googleapis\.com|push\.services\.mozilla\.com|notify\.windows\.com)$/.test(host)
+    || typeof k.p256dh !== 'string' || typeof k.auth !== 'string' || k.p256dh.length > 200 || k.auth.length > 100 || String(b.endpoint).length > 1000)
+    return res.status(400).json({ error: 'Iscrizione push non valida' });
+  const sub = { endpoint: String(b.endpoint), expirationTime: null, keys: { p256dh: k.p256dh, auth: k.auth } };
   const list = (db.pushSubs[req.userId] || []).filter(s => s.endpoint !== sub.endpoint);
   list.push(sub);
   db.pushSubs[req.userId] = list.slice(-5);
@@ -356,9 +438,10 @@ function haversine(a, b) {
   const h = Math.sin(r(b.lat - a.lat) / 2) ** 2 + Math.cos(r(a.lat)) * Math.cos(r(b.lat)) * Math.sin(r(b.lng - a.lng) / 2) ** 2;
   return 2 * R * Math.asin(Math.sqrt(h));
 }
+const keyUser = k => Object.keys(db.shortcutKeys || {}).find(u => typeof k === 'string' && k.length === db.shortcutKeys[u].length && crypto.timingSafeEqual(Buffer.from(k), Buffer.from(db.shortcutKeys[u])));
 app.all('/api/arrive', async (req, res) => {
   const q = { ...req.query, ...(req.body || {}) };
-  const userId = Object.keys(db.shortcutKeys || {}).find(u => db.shortcutKeys[u] === q.k);
+  const userId = keyUser(q.k);
   if (!userId || !userById(userId)) return res.status(401).type('text').send('Chiave non valida');
   let point = null;
   if (q.place === 'home') point = db.settings.home;
@@ -627,7 +710,7 @@ setInterval(syncAll, 15 * 60 * 1000);
 app.post('/api/calendars', auth, async (req, res) => {
   const url = clampStr(req.body.url, 1000).trim();
   if (!/^(webcals?|https?):\/\//i.test(url)) return res.status(400).json({ error: 'Il link deve iniziare con webcal:// o https://' });
-  const cal = { id: uid(), url, name: clampStr(req.body.name, 40) || 'Calendario iPhone', color: clampStr(req.body.color, 9) || '#7ad3f0' };
+  const cal = { id: uid(), url, name: clampStr(req.body.name, 40) || 'Calendario iPhone', color: COLOR.test(req.body.color || '') ? req.body.color : '#7ad3f0' };
   try { extEvents[cal.id] = await fetchCalendar(cal); }
   catch (e) { return res.status(400).json({ error: 'Calendario non leggibile: ' + e.message }); }
   cal.lastSync = now(); cal.count = extEvents[cal.id].length; cal.lastError = null;
@@ -645,7 +728,7 @@ app.post('/api/calendars/sync', auth, async (req, res) => { await syncAll(); res
 
 // feed .ics per il Calendario di iPhone (Impostazioni › Calendario › Account › Calendario sottoscritto)
 app.get('/api/calendar.ics', (req, res) => {
-  const userId = Object.keys(db.shortcutKeys || {}).find(u => db.shortcutKeys[u] === req.query.k);
+  const userId = keyUser(req.query.k);
   if (!userId) return res.status(401).type('text').send('Chiave non valida');
   res.set('Content-Type', 'text/calendar; charset=utf-8').send(buildIcs(db, userId));
 });
@@ -834,7 +917,7 @@ app.delete('/api/medtypes/:id', auth, (req, res) => {
 });
 
 // ---------------------------------------------------------------- archivio cifrato
-require('./vault')(app, { db: () => db, auth, persist, push, other, store, limited, fail, succeed, waitMsg, checkPin, broadcast });
+require('./vault')(app, { db: () => db, auth, persist, persistQuiet, push, other, store, limited, fail, succeed, waitMsg, checkPin, broadcast, ipOf });
 
 // ---------------------------------------------------------------- statici
 const pub = path.join(__dirname, '..', 'public');
@@ -853,6 +936,7 @@ app.get(/^\/(?!api\/).*/, (req, res) => res.sendFile(path.join(pub, 'index.html'
   db = { ...emptyDb(), ...db, settings: { ...emptyDb().settings, ...(db.settings || {}) } };
   // migrazione: token in chiaro -> hash
   for (const [k, v] of Object.entries(db.tokens || {})) if (typeof v === 'string') { delete db.tokens[k]; db.tokens[tokHash(k)] = { u: v, c: now(), l: now() }; }
+  for (const v of Object.values(db.tokens || {})) if (!v.id) { v.id = uid(); v.ua = v.ua || 'dispositivo (accesso precedente)'; }
   initVapid();
   await store.save(db);
   syncAll().catch(() => {});
