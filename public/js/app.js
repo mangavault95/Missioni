@@ -2357,6 +2357,8 @@ document.addEventListener('click', e => {
   sfx.unlock();
   const el = e.target.closest('[data-act]');
   if (!el) return;
+  // tocco dentro un pannello (non sullo sfondo): lascia lavorare label, selettori file, link
+  if (el.dataset.act === 'sheetBg' && e.target !== el) return;
   const fn = A[el.dataset.act];
   if (fn) { e.preventDefault(); Promise.resolve(fn(el.dataset, el, e)).catch(err => console.error(err)); }
 });

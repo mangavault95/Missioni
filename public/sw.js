@@ -1,5 +1,5 @@
 // Service worker: cache dell'app + notifiche push
-const CACHE = 'missioni-v4';
+const CACHE = 'missioni-v5';
 const SHELL = ['/', '/index.html', '/css/app.css', '/js/app.js', '/js/icons.js', '/js/mapstyle.js', '/js/geo.js', '/js/util.js', '/js/sfx.js', '/js/vault.js',
   '/vendor/maplibre/maplibre-gl.js', '/vendor/maplibre/maplibre-gl.css', '/manifest.webmanifest', '/icons/icon-192.png'];
 
