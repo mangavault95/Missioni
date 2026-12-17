@@ -9,6 +9,33 @@ const { fetchCalendar, buildIcs } = require('./ical');
 const PORT = process.env.PORT || 3000;
 const store = createStore();
 const app = express();
+app.disable('x-powered-by');
+app.set('trust proxy', 1);
+// intestazioni di sicurezza (CSP stretta: niente script esterni, niente iframe altrui)
+const CSP = [
+  "default-src 'self'",
+  "script-src 'self' 'wasm-unsafe-eval'",
+  "worker-src 'self' blob:",
+  "connect-src 'self' https://tiles.openfreemap.org https://photon.komoot.io https://overpass-api.de",
+  "img-src 'self' data: blob: https://tiles.openfreemap.org",
+  "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+  "font-src 'self' data: https://fonts.gstatic.com",
+  "frame-src 'self' blob:",
+  "object-src 'none'", "base-uri 'none'", "form-action 'self'", "frame-ancestors 'none'",
+].join('; ');
+app.use((req, res, next) => {
+  res.set({
+    'Content-Security-Policy': CSP,
+    'X-Content-Type-Options': 'nosniff',
+    'X-Frame-Options': 'DENY',
+    'Referrer-Policy': 'no-referrer',
+    'Permissions-Policy': 'camera=(self), geolocation=(self), microphone=(), payment=()',
+    'Cross-Origin-Opener-Policy': 'same-origin',
+  });
+  if (req.secure) res.set('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+  if (req.path.startsWith('/api/')) res.set('Cache-Control', 'no-store');
+  next();
+});
 app.use(express.json({ limit: '1mb' }));
 
 // ---------------------------------------------------------------- stato
@@ -55,7 +82,51 @@ function persist() {
   broadcast({ type: 'sync', version: db.version });
 }
 
-const hashPin = pin => crypto.createHash('sha256').update('missioni:' + String(pin)).digest('hex');
+// PIN: scrypt con sale casuale (il vecchio formato sha256 viene aggiornato al primo accesso)
+const legacyPin = pin => crypto.createHash('sha256').update('missioni:' + String(pin)).digest('hex');
+function hashPin(pin) {
+  const salt = crypto.randomBytes(16).toString('hex');
+  return 's2:' + salt + ':' + crypto.scryptSync(String(pin), salt, 32, { N: 32768, r: 8, p: 1, maxmem: 64 * 1024 * 1024 }).toString('hex');
+}
+function checkPin(pin) {
+  const h = db.pinHash || '';
+  if (h.startsWith('s2:')) {
+    const [, salt, hex] = h.split(':');
+    const got = crypto.scryptSync(String(pin), salt, 32, { N: 32768, r: 8, p: 1, maxmem: 64 * 1024 * 1024 });
+    return crypto.timingSafeEqual(got, Buffer.from(hex, 'hex'));
+  }
+  const ok = crypto.timingSafeEqual(Buffer.from(legacyPin(pin)), Buffer.from(h.padEnd(64, '0').slice(0, 64)));
+  if (ok) { db.pinHash = hashPin(pin); persist(); }
+  return ok;
+}
+// limitatore tentativi: per chiave (IP o utente) + contatore globale
+const limiter = new Map(); // key -> {n, until}
+function limited(key) { const l = limiter.get(key); return l && l.until > now() ? Math.ceil((l.until - now()) / 1000) : 0; }
+function fail(key, base = 30, cap = 24 * 3600) {
+  const l = limiter.get(key) || { n: 0, until: 0 };
+  l.n++;
+  if (l.n >= 5) l.until = now() + Math.min(base * 2 ** (l.n - 5), cap) * 1000;
+  limiter.set(key, l);
+  return l.n;
+}
+const succeed = key => limiter.delete(key);
+const waitMsg = s => s > 90 ? `${Math.ceil(s / 60)} minuti` : `${s} secondi`;
+// token di sessione: nel database solo l'hash, scadono dopo 90 giorni di inattività
+const tokHash = t => crypto.createHash('sha256').update(String(t)).digest('hex');
+const TOKEN_IDLE = 90 * 86400000;
+function newToken(userId) {
+  const t = crypto.randomBytes(32).toString('hex');
+  db.tokens[tokHash(t)] = { u: userId, c: now(), l: now() };
+  return t;
+}
+function tokenUser(t) {
+  if (!t) return null;
+  const k = tokHash(t), v = db.tokens[k];
+  if (!v) return null;
+  if (now() - v.l > TOKEN_IDLE) { delete db.tokens[k]; persist(); return null; }
+  if (now() - v.l > 86400000) { v.l = now(); persist(); }
+  return v.u;
+}
 
 // ---------------------------------------------------------------- SSE
 const clients = new Set(); // {res,userId}
@@ -92,7 +163,7 @@ const money = n => '$' + Math.round(n).toLocaleString('it-IT');
 
 function auth(req, res, next) {
   const t = (req.headers.authorization || '').replace('Bearer ', '') || req.query.token;
-  const userId = db.tokens[t];
+  const userId = tokenUser(t);
   if (!userId || !userById(userId)) return res.status(401).json({ error: 'non autorizzato' });
   req.userId = userId;
   req.user = userById(userId);
@@ -107,8 +178,8 @@ function shortcutKey(userId) {
 const EPHEMERAL = !!process.env.RENDER && !process.env.DATABASE_URL;
 
 function publicState(userId) {
-  const { pinHash, tokens, vapid, pushSubs, shortcutKeys, ...rest } = db;
-  return { ...rest, extEvents: Object.values(extEvents).flat(), me: userId, pushKey: db.vapid.publicKey, hasPush: (pushSubs[userId] || []).length > 0, shortcutKey: shortcutKey(userId), ephemeral: EPHEMERAL };
+  const { pinHash, tokens, vapid, pushSubs, shortcutKeys, vault, ...rest } = db;
+  return { ...rest, vaultSetup: !!vault?.setup, extEvents: Object.values(extEvents).flat(), me: userId, pushKey: db.vapid.publicKey, hasPush: (pushSubs[userId] || []).length > 0, shortcutKey: shortcutKey(userId), ephemeral: EPHEMERAL };
 }
 
 function tx(userId, amount, label, ref) {
@@ -171,18 +242,48 @@ app.post('/api/setup', (req, res) => {
 app.post('/api/login', (req, res) => {
   const { pin, userId } = req.body || {};
   if (!db.setup) return res.status(400).json({ error: 'non configurato' });
-  if (hashPin(pin) !== db.pinHash) return res.status(401).json({ error: 'PIN errato' });
   if (!userById(userId)) return res.status(400).json({ error: 'giocatore sconosciuto' });
-  const token = crypto.randomBytes(24).toString('hex');
-  db.tokens[token] = userId;
+  const wait = limited('ip:' + req.ip) || limited('login');
+  if (wait) return res.status(429).json({ error: `Troppi tentativi. Riprova tra ${waitMsg(wait)}.` });
+  if (!checkPin(pin)) {
+    fail('ip:' + req.ip);
+    const g = fail('login', 60, 15 * 60); // blocco globale breve: nessuno può chiudervi fuori a lungo
+    if (g === 5 || g === 10) for (const u of db.users) push(u.id, { kind: 'security', tag: 'sec-login', title: 'SICUREZZA', body: `${g} tentativi di accesso con PIN errato. Se non siete stati voi, cambiate il PIN in Profilo.` });
+    return res.status(401).json({ error: 'PIN errato' });
+  }
+  succeed('ip:' + req.ip); succeed('login');
+  const token = newToken(userId);
   persist();
   res.json({ token });
 });
 
 app.post('/api/logout', auth, (req, res) => {
   const t = (req.headers.authorization || '').replace('Bearer ', '');
-  delete db.tokens[t];
+  delete db.tokens[tokHash(t)];
   persist();
+  res.json({ ok: true });
+});
+// esci da tutti gli altri dispositivi
+app.post('/api/logout-others', auth, (req, res) => {
+  const k = tokHash((req.headers.authorization || '').replace('Bearer ', ''));
+  let n = 0;
+  for (const key of Object.keys(db.tokens)) if (key !== k) { delete db.tokens[key]; n++; }
+  persist();
+  res.json({ ok: true, n });
+});
+// cambio PIN (serve quello attuale)
+app.post('/api/pin', auth, (req, res) => {
+  const { oldPin, newPin } = req.body || {};
+  const wait = limited('pin:' + req.userId);
+  if (wait) return res.status(429).json({ error: `Troppi tentativi. Riprova tra ${waitMsg(wait)}.` });
+  if (!checkPin(oldPin)) { fail('pin:' + req.userId); return res.status(401).json({ error: 'PIN attuale errato' }); }
+  if (!/^\d{6,12}$/.test(String(newPin || ''))) return res.status(400).json({ error: 'Il nuovo PIN deve avere da 6 a 12 cifre' });
+  succeed('pin:' + req.userId);
+  db.pinHash = hashPin(newPin);
+  const k = tokHash((req.headers.authorization || '').replace('Bearer ', ''));
+  for (const key of Object.keys(db.tokens)) if (key !== k) delete db.tokens[key];
+  persist();
+  push(other(req.userId).id, { kind: 'security', tag: 'sec-pin', title: 'SICUREZZA', body: `${req.user.name} ha cambiato il PIN di casa. Accedi di nuovo con quello nuovo.` });
   res.json({ ok: true });
 });
 
@@ -205,10 +306,6 @@ app.patch('/api/settings', auth, (req, res) => {
   if (b.babyName != null) s.babyName = clampStr(b.babyName, 30);
   if (b.radius != null) s.radius = Math.max(30, Math.min(2000, Number(b.radius) || 150));
   if (b.home !== undefined) s.home = cleanPlace(b.home);
-  if (b.newPin) {
-    if (String(b.newPin).length < 4) return res.status(400).json({ error: 'PIN troppo corto' });
-    db.pinHash = hashPin(b.newPin);
-  }
   persist();
   res.json({ ok: true });
 });
@@ -735,8 +832,12 @@ app.delete('/api/medtypes/:id', auth, (req, res) => {
   res.json({ ok: true });
 });
 
+// ---------------------------------------------------------------- archivio cifrato
+require('./vault')(app, { db: () => db, auth, persist, push, other, store, limited, fail, succeed, waitMsg, checkPin });
+
 // ---------------------------------------------------------------- statici
 const pub = path.join(__dirname, '..', 'public');
+app.use('/vendor/pdfjs', express.static(path.join(__dirname, '..', 'node_modules', 'pdfjs-dist'), { maxAge: '30d', index: false }));
 app.use('/vendor/maplibre', express.static(path.join(__dirname, '..', 'node_modules', 'maplibre-gl', 'dist'), { maxAge: '30d' }));
 app.get('/sw.js', (req, res) => { res.set('Cache-Control', 'no-cache'); res.sendFile(path.join(pub, 'sw.js')); });
 app.use(express.static(pub, { maxAge: 0 }));
@@ -746,6 +847,8 @@ app.get(/^\/(?!api\/).*/, (req, res) => res.sendFile(path.join(pub, 'index.html'
 (async () => {
   db = (await store.load()) || emptyDb();
   db = { ...emptyDb(), ...db, settings: { ...emptyDb().settings, ...(db.settings || {}) } };
+  // migrazione: token in chiaro -> hash
+  for (const [k, v] of Object.entries(db.tokens || {})) if (typeof v === 'string') { delete db.tokens[k]; db.tokens[tokHash(k)] = { u: v, c: now(), l: now() }; }
   initVapid();
   await store.save(db);
   syncAll().catch(() => {});

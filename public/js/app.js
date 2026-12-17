@@ -6,6 +6,7 @@ import {
   toLocalInput, fromLocalInput, getPath, setPath, rid, isIOS, navUrl, NAV_APPS, urlB64ToUint8Array,
 } from './util.js';
 import { sfx } from './sfx.js';
+import * as VX from './vault.js';
 
 // =====================================================================  stato
 let S = null;                         // stato dal server
@@ -109,7 +110,7 @@ async function showLogin(msg) {
       <div class="label">Nome della bimba</div>
       <input class="input" data-bind="setup.baby" placeholder="Es. Sofia">
       <div class="label">PIN condiviso <small>lo userete entrambi per entrare</small></div>
-      <input class="input pin" data-bind="setup.pin" inputmode="numeric" type="password" maxlength="8" placeholder="••••">
+      <input class="input pin" data-bind="setup.pin" inputmode="numeric" type="password" maxlength="12" placeholder="••••">
       <div style="height:18px"></div>
       <button class="btn primary" data-act="doSetup">Inizia la partita</button>
     </div></div>`;
@@ -123,7 +124,7 @@ async function showLogin(msg) {
     <div class="players">${st.users.map(u => `<button class="${u.id === ui.login.userId ? 'on' : ''}" data-act="pickPlayer" data-id="${u.id}">
       <span class="av" style="background:${esc(u.color)}">${esc(u.initial)}</span>${esc(u.name)}</button>`).join('')}</div>
     <div class="label">PIN</div>
-    <input class="input pin" data-bind="login.pin" inputmode="numeric" type="password" maxlength="8" placeholder="••••" id="pinInput">
+    <input class="input pin" data-bind="login.pin" inputmode="numeric" type="password" maxlength="12" placeholder="••••" id="pinInput">
     ${msg ? `<div class="note" style="color:var(--red)">${esc(msg)}</div>` : ''}
     <div style="height:16px"></div>
     <button class="btn primary" data-act="doLogin">Entra</button>
@@ -131,6 +132,7 @@ async function showLogin(msg) {
 }
 
 function logout(silent) {
+  try { lockVault(); } catch {}
   if (!silent && token) fetch('/api/logout', { method: 'POST', headers: { Authorization: 'Bearer ' + token } });
   token = null; localStorage.removeItem('token');
   location.reload();
@@ -195,8 +197,8 @@ function applyState() {
 }
 
 const TABS = () => [
-  ['mappa', 'Mappa'], ['missioni', 'Missioni'], ['calendario', 'Agenda'],
-  ['bimba', S.settings.babyName || 'Bimba'], ['banca', 'Banca'], ['profilo', 'Profilo'],
+  ['mappa', 'Mappa'], ['missioni', 'Missioni'], ['bimba', S.settings.babyName || 'Bimba'],
+  ['archivio', 'Archivio'], ['profilo', 'Profilo'],
 ];
 
 function renderTopbar() {
@@ -220,8 +222,8 @@ function renderPanel(keepScroll) {
   const top = panel.scrollTop;
   const v = {
     missioni: () => ui.view === 'form' ? viewMissionForm() : ui.view === 'detail' ? viewMissionDetail() : viewMissions(),
-    calendario: viewCalendar, bimba: viewBaby, banca: viewBank, profilo: viewProfile,
-  }[ui.tab];
+    bimba: viewBaby, archivio: viewArchive, profilo: viewProfile,
+  }[ui.tab] || viewBaby;
   panel.innerHTML = v();
   if (keepScroll) panel.scrollTop = top; else panel.scrollTop = 0;
 }
@@ -686,6 +688,234 @@ function babyLog() {
   return `<div class="list">${out}</div>${ui.logAll ? '' : '<div style="height:8px"></div><button class="btn ghost sm" style="width:100%" data-act="logAll">Mostra ultimi 30 giorni</button>'}`;
 }
 
+// =====================================================================  viste: ARCHIVIO (cifrato end-to-end)
+const VS = { info: null, docs: null, log: [], usage: null, vtoken: null, q: '', cat: '', busy: '', err: '', lastAct: Date.now(), hiddenAt: 0, view: null };
+const VAULT_IDLE = 5 * 60 * 1000;
+const DOC_CATS = () => [
+  ['bollette', 'Bollette', 'soldi'], ['buste', 'Buste paga', 'wallet'], ['preventivi', 'Preventivi', 'attrezzi'],
+  ['casa', 'Casa', 'casa'], ['assicurazioni', 'Assicurazioni', 'shield'], ['auto', 'Auto', 'auto'],
+  ['salute', 'Salute', 'farmacia'], ['fisco', 'Tasse e banca', 'bank'], ['bimba', S.settings.babyName || 'Bimba', 'bimba'],
+  ['identita', 'Documenti personali', 'user'], ['altro', 'Altro', 'file'],
+];
+const catOf = k => DOC_CATS().find(c => c[0] === k) || DOC_CATS().at(-1);
+const fmtSize = n => n < 1024 ? n + ' B' : n < 1048576 ? Math.round(n / 1024) + ' KB' : (n / 1048576).toFixed(1).replace('.', ',') + ' MB';
+const fmtDate = s => { if (!s) return ''; const [y, m, d] = s.split('-'); return `${+d} ${MESI[+m - 1].slice(0, 3).toLowerCase()} ${y}`; };
+const todayStr = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
+const LOG_TXT = { setup: 'ha creato l’archivio', unlock: 'ha aperto l’archivio', fail: 'tentativo con frase errata', add: 'ha aggiunto', edit: 'ha modificato', delete: 'ha eliminato', open: 'ha visualizzato', pass: 'ha cambiato la frase segreta', rec: 'ha rigenerato il codice di recupero', device: 'ha attivato Face ID su', undevice: 'ha disattivato Face ID su un dispositivo', reset: 'ha azzerato l’archivio' };
+
+async function vaultApi(method, url, body, raw) {
+  const r = await fetch(url, {
+    method, headers: { Authorization: 'Bearer ' + token, 'X-Vault': VS.vtoken || '', ...(raw ? { 'Content-Type': 'application/octet-stream' } : body ? { 'Content-Type': 'application/json' } : {}) },
+    body: raw ? body : body ? JSON.stringify(body) : undefined,
+  });
+  if (r.status === 423) { lockVault('Sessione scaduta: archivio richiuso'); throw new Error('bloccato'); }
+  if (!r.ok) { const j = await r.json().catch(() => ({})); const e = new Error(j.error || 'Errore'); toast('ERRORE', e.message, 'err'); throw e; }
+  return url.includes('/blob/') && method === 'GET' ? new Uint8Array(await r.arrayBuffer()) : r.json();
+}
+async function vaultEnter() {
+  try { VS.info = await api('GET', '/api/vault/info'); } catch { return; }
+  if (VX.isOpen() && !VS.docs) await loadDocs();
+  if (ui.tab === 'archivio') renderPanel(true);
+}
+async function loadDocs() {
+  const r = await vaultApi('GET', '/api/vault/docs');
+  const out = [];
+  for (const d of r.docs) {
+    try { out.push({ ...d, m: await VX.decMeta(d.meta, d.id) }); }
+    catch { out.push({ ...d, m: { title: '⚠ Documento illeggibile', cat: 'altro' }, bad: true }); }
+  }
+  VS.docs = out; VS.log = r.log; VS.usage = r.usage;
+}
+function lockVault(msg) {
+  const was = VX.isOpen();
+  if (VS.vtoken) fetch('/api/vault/lock', { method: 'POST', headers: { Authorization: 'Bearer ' + token, 'X-Vault': VS.vtoken } }).catch(() => {});
+  VX.closeMaster(); VS.vtoken = null; VS.docs = null; VS.log = []; closeViewer();
+  if (ui.sheet?.type?.startsWith('v') && ui.sheet.type !== 'vrec' && ui.sheet.type !== 'vreset') closeSheet();
+  if (ui.tab === 'archivio') renderPanel(true);
+  if (was && msg) toast('ARCHIVIO BLOCCATO', msg);
+}
+async function afterUnlock(kek, r) {
+  await VX.setMaster(await VX.unwrap(kek, r.wrapped));
+  VS.vtoken = r.vtoken; VS.lastAct = Date.now();
+  await loadDocs();
+}
+
+function viewArchive() {
+  const head = `${headRow()}<div class="eyebrow">Cassaforte di famiglia</div><div class="h1">Archivio</div>`;
+  if (!VS.info) { setTimeout(vaultEnter); return head + '<div class="muted">Caricamento…</div>'; }
+  if (!VS.info.setup) return head + `
+    <div class="vhero">${ICONS.shield}<div><b>Bollette, buste paga, preventivi, assicurazioni…</b>
+      <p>Tutto in un posto, cifrato <b>sul telefono</b> prima di partire: il server conserva solo dati illeggibili. Neanche chi gestisce il server o il database può aprirli.</p></div></div>
+    <div class="list vfeat">
+      <div class="li"><span class="ic">${ICONS.lock}</span><div class="t"><b>Frase segreta dell'archivio</b><small>Diversa dal PIN dell'app. La conoscete solo voi due.</small></div></div>
+      <div class="li"><span class="ic">${ICONS.face}</span><div class="t"><b>Face ID</b><small>Dopo il primo accesso si apre con il viso (iOS 18+).</small></div></div>
+      <div class="li"><span class="ic">${ICONS.clock}</span><div class="t"><b>Si richiude da solo</b><small>Dopo 5 minuti di inattività o se esci dall'app.</small></div></div>
+      <div class="li"><span class="ic">${ICONS.camera}</span><div class="t"><b>Scanner e file</b><small>Fotografa i fogli o carica PDF, Word, Excel, immagini.</small></div></div>
+    </div>
+    <div style="height:14px"></div><button class="btn primary" data-act="vSetupOpen">${ICONS.shield} Crea l'archivio</button>`;
+  if (!VX.isOpen()) {
+    const dev = (VS.info.devices || []).find(d => d.id === localStorage.getItem('vaultDev'));
+    const wait = VS.info.wait;
+    return head + `
+    <div class="vlock">
+      <div class="vlock-ic">${ICONS.lock}</div>
+      <div class="vlock-t">Archivio bloccato</div>
+      <div class="muted" style="text-align:center;margin-bottom:14px">${VS.info && VS.docs === null ? 'Inserisci la frase segreta per aprirlo.' : ''}</div>
+      ${dev ? `<button class="btn primary" data-act="vUnlockDev" ${VS.busy || wait ? 'disabled' : ''}>${ICONS.face} Sblocca con Face ID</button><div class="vor">oppure</div>` : ''}
+      <input class="input" id="vPass" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Frase segreta" ${wait ? 'disabled' : ''}>
+      ${VS.err ? `<div class="note" style="color:#ff8fa3">${esc(VS.err)}</div>` : ''}
+      ${wait ? `<div class="note" style="color:var(--yellow)">Troppi tentativi sbagliati: riprova tra ${dur(wait * 1000)}.</div>` : ''}
+      <div style="height:10px"></div>
+      <button class="btn ${dev ? 'ghost' : 'primary'}" data-act="vUnlock" ${VS.busy || wait ? 'disabled' : ''}>${VS.busy || `${ICONS.unlock} Sblocca`}</button>
+      <button class="btn ghost sm" style="width:100%;margin-top:14px" data-act="vRecOpen">Ho dimenticato la frase</button>
+    </div>`;
+  }
+  const docs = VS.docs || [];
+  const counts = {}; for (const d of docs) counts[d.m.cat] = (counts[d.m.cat] || 0) + 1;
+  const soon = docs.filter(d => d.m.due && new Date(d.m.due) - Date.now() < 30 * 86400000);
+  return head + `
+    <div class="vtools">
+      <label class="btn primary vbig">${ICONS.camera} Scansiona<input type="file" accept="image/*" capture="environment" id="vScanFirst" hidden></label>
+      <label class="btn ghost vbig">${ICONS.upload} Carica file<input type="file" id="vFile" hidden></label>
+    </div>
+    ${soon.length ? `<div class="card vsoon"><b>${ICONS.bell} Scadenze</b>${soon.sort((a, b) => a.m.due.localeCompare(b.m.due)).slice(0, 4).map(d => `<div class="vsoon-r" data-act="vOpen" data-id="${d.id}"><span>${esc(d.m.title)}</span><span class="${new Date(d.m.due) < Date.now() ? 'neg' : ''}">${fmtDate(d.m.due)}</span></div>`).join('')}</div>` : ''}
+    <div class="search" style="margin-top:12px">${ICONS.search}<input class="input" data-bind="vs.q" data-after="vsearch" value="${esc(VS.q)}" placeholder="Cerca per titolo, note, importo…" autocomplete="off"></div>
+    <div class="vchips">${[['', 'Tutti', 'file', docs.length], ...DOC_CATS().filter(c => counts[c[0]]).map(c => [...c, counts[c[0]]])].map(([k, l, ic, n]) => `<button class="${VS.cat === k ? 'on' : ''}" data-act="vCat" data-cat="${k}">${ICONS[ic]}${esc(l)} <i>${n}</i></button>`).join('')}</div>
+    <div id="vlist">${vaultList()}</div>
+    <button class="fold ${ui.vSecOpen ? 'open' : ''}" data-act="vSecToggle" style="margin-top:22px">
+      <span class="fold-ic">${ICONS.shield}</span>
+      <span class="fold-t"><b>Sicurezza archivio</b><small>Face ID, frase, codice di recupero, accessi${VS.usage ? ` · ${fmtSize(VS.usage.used)} usati` : ''}</small></span>
+      <span class="fold-ch"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg></span>
+    </button>
+    ${ui.vSecOpen ? `<div class="fold-body">${vaultSecurity()}</div>` : ''}
+    <div style="height:10px"></div><button class="btn ghost" data-act="vLock">${ICONS.lock} Blocca ora</button>`;
+}
+function vaultList() {
+  const q = VS.q.trim().toLowerCase();
+  const list = (VS.docs || []).filter(d => (!VS.cat || d.m.cat === VS.cat) &&
+    (!q || [d.m.title, d.m.notes, d.m.amount, d.m.name, catOf(d.m.cat)[1]].some(x => String(x || '').toLowerCase().includes(q))))
+    .sort((a, b) => String(b.m.date || '').localeCompare(String(a.m.date || '')) || b.ts - a.ts);
+  if (!list.length) return `<div class="empty"><div class="big">${(VS.docs || []).length ? 'Nessun risultato' : 'Archivio vuoto'}</div>${(VS.docs || []).length ? 'Prova un’altra ricerca.' : 'Scansiona il primo documento o carica un file.'}</div>`;
+  let out = '', last = '';
+  for (const d of list) {
+    const y = (d.m.date || '').slice(0, 4) || 'Senza data';
+    if (y !== last) { out += `<div class="dayhead">${y}</div>`; last = y; }
+    const c = catOf(d.m.cat), late = d.m.due && new Date(d.m.due) < Date.now();
+    out += `<div class="li vdoc" data-act="vOpen" data-id="${d.id}"><span class="ic">${ICONS[c[2]]}</span>
+      <div class="t"><b>${esc(d.m.title || 'Senza titolo')}</b><small>${[fmtDate(d.m.date), esc(c[1]), d.m.amount ? '€ ' + esc(d.m.amount) : '', fmtSize(d.m.size || d.size)].filter(Boolean).join(' · ')}</small>
+      ${d.m.due ? `<small class="${late ? 'neg' : ''}">Scadenza ${fmtDate(d.m.due)}</small>` : ''}</div>
+      <span class="vext">${esc(extOf(d.m))}</span></div>`;
+  }
+  return `<div class="list">${out}</div>`;
+}
+const extOf = m => (m.name?.split('.').pop() || (m.mime || '').split('/').pop() || '').slice(0, 4).toUpperCase();
+function vaultSecurity() {
+  const devs = VS.info?.devices || [], here = devs.find(d => d.id === localStorage.getItem('vaultDev'));
+  return `
+    <div class="switch"><div class="t">Face ID su questo telefono<small>${here ? `Attivo dal ${fmtDay(here.created)}` : VX.passkeySupported() ? 'Apri l’archivio col viso invece di scrivere la frase' : 'Non disponibile su questo browser'}</small></div>
+      ${here ? `<button class="btn sm ghost" data-act="vDevOff" data-id="${here.id}">Disattiva</button>` : VX.passkeySupported() ? `<button class="btn sm primary" data-act="vDevOn">Attiva</button>` : ''}</div>
+    ${devs.filter(d => d !== here).map(d => `<div class="switch"><div class="t">${esc(d.name)}<small>Face ID attivato il ${fmtDay(d.created)}</small></div><button class="btn sm ghost" data-act="vDevOff" data-id="${d.id}">Rimuovi</button></div>`).join('')}
+    <div class="btns"><button class="btn ghost sm" data-act="vPassOpen">Cambia frase</button><button class="btn ghost sm" data-act="vNewRec">Nuovo codice di recupero</button></div>
+    ${VS.usage ? `<div class="label">Spazio</div><div class="vbar"><i style="width:${Math.min(100, VS.usage.used / VS.usage.cap * 100).toFixed(1)}%"></i></div><div class="note" style="margin-top:4px">${fmtSize(VS.usage.used)} di ${fmtSize(VS.usage.cap)} · ${(VS.docs || []).length} documenti</div>` : ''}
+    <div class="label">Ultimi accessi e modifiche</div>
+    <div class="list vlog">${VS.log.slice(0, 25).map(l => {
+      const doc = VS.docs?.find(d => d.id === l.d);
+      return `<div class="li"><span class="ic ${l.a === 'fail' ? 'bad' : ''}">${ICONS[l.a === 'fail' ? 'close' : l.a === 'open' ? 'file' : 'clock']}</span><div class="t"><b>${esc(user(l.u).name)} ${LOG_TXT[l.a] || l.a}${doc ? ' · ' + esc(doc.m.title) : l.a === 'device' ? ' ' + esc(l.d) : ''}</b><small>${fmtWhen(l.ts)}${l.a === 'unlock' ? (l.d === 'dev' ? ' · Face ID' : l.d === 'rec' ? ' · codice di recupero' : ' · frase') : ''}</small></div></div>`;
+    }).join('') || '<div class="muted">Nessun evento.</div>'}</div>
+    <div class="note">I documenti sono cifrati con AES-256 sul telefono. La chiave si ricava dalla frase segreta e non esce mai dal dispositivo: senza frase o codice di recupero nessuno può leggerli, nemmeno noi.</div>
+    <button class="btn danger sm" style="width:100%;margin-top:12px" data-act="vResetOpen">Elimina l'intero archivio</button>`;
+}
+
+// --------------------------------------------- visualizzatore
+let viewerUrl = null;
+function closeViewer() {
+  const v = $('#viewer'); if (v) v.remove();
+  if (viewerUrl) { URL.revokeObjectURL(viewerUrl); viewerUrl = null; }
+  VS.view = null;
+}
+async function openViewer(id) {
+  const d = VS.docs.find(x => x.id === id); if (!d) return;
+  closeViewer();
+  const c = catOf(d.m.cat);
+  const el = document.createElement('div'); el.id = 'viewer';
+  el.innerHTML = `<div class="vw-hd"><button data-act="vClose">${ICONS.back}</button><div class="vw-t"><b>${esc(d.m.title)}</b><small>${esc(c[1])}${d.m.date ? ' · ' + fmtDate(d.m.date) : ''}</small></div></div>
+    <div class="vw-body"><div class="vw-load">${ICONS.lock}<br>Decifratura…</div></div>
+    <div class="vw-info">
+      ${d.m.amount ? `<div><span>Importo</span><b>€ ${esc(d.m.amount)}</b></div>` : ''}
+      ${d.m.due ? `<div><span>Scadenza</span><b class="${new Date(d.m.due) < Date.now() ? 'neg' : ''}">${fmtDate(d.m.due)}</b></div>` : ''}
+      <div><span>File</span><b>${esc(d.m.name || '')} · ${fmtSize(d.m.size || d.size)}</b></div>
+      <div><span>Aggiunto</span><b>${esc(user(d.by).name)} · ${fmtDay(d.ts)}</b></div>
+      ${d.m.notes ? `<p>${esc(d.m.notes)}</p>` : ''}
+    </div>
+    <div class="vw-ft">
+      <button class="btn primary" data-act="vShare" data-id="${d.id}">${ICONS.share} Apri / Salva</button>
+      <button class="btn ghost" data-act="vEdit" data-id="${d.id}">${ICONS.edit}</button>
+      <button class="btn danger" data-act="vDel" data-id="${d.id}">${ICONS.trash}</button>
+    </div>`;
+  document.body.appendChild(el);
+  VS.view = { id };
+  try {
+    const bytes = await VX.decBytes(await vaultApi('GET', '/api/vault/blob/' + d.fileId), 'file:' + d.fileId);
+    if (VS.view?.id !== id) return;
+    VS.view.bytes = bytes;
+    const body = el.querySelector('.vw-body');
+    const mime = d.m.mime || '';
+    if (mime.startsWith('image/')) {
+      viewerUrl = URL.createObjectURL(new Blob([bytes], { type: mime }));
+      body.innerHTML = `<img src="${viewerUrl}" alt="">`;
+    } else if (mime === 'application/pdf') {
+      body.innerHTML = '<div class="vw-pdf"></div>';
+      await VX.renderPdf(body.firstChild, bytes).catch(e => { body.innerHTML = `<div class="vw-load">Anteprima non riuscita (${esc(e.message)}).<br>Usa "Apri / Salva".</div>`; });
+    } else {
+      body.innerHTML = `<div class="vw-load"><span class="vext big">${esc(extOf(d.m))}</span><br>Anteprima non disponibile per questo tipo di file.<br>Tocca <b>Apri / Salva</b> per aprirlo con Word, Pages, File…</div>`;
+    }
+  } catch (e) { if (e.message !== 'bloccato') el.querySelector('.vw-body').innerHTML = `<div class="vw-load">Impossibile decifrare il documento.</div>`; }
+}
+
+// --------------------------------------------- caricamento
+async function saveDocument(data) {
+  const fileId = VX.randHex(16), id = VX.randHex(16);
+  data.busy = 'Cifratura…'; renderSheet();
+  const ct = await VX.encBytes(data.bytes, 'file:' + fileId);
+  data.busy = `Invio ${fmtSize(ct.length)}…`; renderSheet();
+  await vaultApi('POST', '/api/vault/blob/' + fileId, ct, true);
+  if (VS.usage) VS.usage.used += ct.length;
+  const m = { title: data.title.trim() || data.name, cat: data.cat, date: data.date, amount: data.amount, due: data.due, notes: data.notes, name: data.name, mime: data.mime, size: data.bytes.length };
+  const doc = await vaultApi('POST', '/api/vault/docs', { id, fileId, meta: await VX.encMeta(m, id) });
+  VS.docs.unshift({ ...doc, m });
+  data.bytes = null;
+}
+async function pickedFile(file) {
+  if (!file) return;
+  if (file.size > 38 * 1048576) return toast('FILE TROPPO GRANDE', 'Massimo 38 MB per documento', 'err');
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  const mime = file.type || ({ pdf: 'application/pdf', doc: 'application/msword', docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', xls: 'application/vnd.ms-excel', xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }[file.name.split('.').pop().toLowerCase()] || 'application/octet-stream');
+  openSheet('vdoc', { bytes, name: file.name, mime, title: file.name.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' '), cat: VS.cat || guessCat(file.name), date: todayStr(), amount: '', due: '', notes: '' });
+}
+function guessCat(name) {
+  const n = name.toLowerCase();
+  return /bollett|enel|luce|gas|acqua|tim|vodafone|iliad|fastweb|wind|tari/.test(n) ? 'bollette' : /busta|cedolin|paga|stipend/.test(n) ? 'buste'
+    : /preventiv/.test(n) ? 'preventivi' : /assicura|polizza|rca/.test(n) ? 'assicurazioni' : /730|f24|irpef|imu|cud|\bcu\b|banca|estratto/.test(n) ? 'fisco' : 'altro';
+}
+// scanner: più pagine -> un PDF
+async function scanAdd(file) {
+  if (!file) return;
+  const s = ui.sheet?.type === 'vscan' ? ui.sheet.data : null;
+  const data = s || { pages: [], enhance: true };
+  if (!s) openSheet('vscan', data);
+  data.working = true; renderSheet();
+  const pg = { file, rot: 0 };
+  await scanRender(pg, data.enhance);
+  data.pages.push(pg); data.working = false; renderSheet();
+}
+async function scanRender(pg, enhance) {
+  const c = await VX.scanPage(pg.file, { enhance, rotate: pg.rot });
+  pg.canvas = c;
+  const t = document.createElement('canvas'), k = 240 / Math.max(c.width, c.height);
+  t.width = c.width * k; t.height = c.height * k; t.getContext('2d').drawImage(c, 0, 0, t.width, t.height);
+  pg.thumb = t.toDataURL('image/jpeg', .7);
+}
+
 // =====================================================================  viste: BANCA
 function viewBank() {
   const m = me(), p = partner();
@@ -764,8 +994,11 @@ function viewProfile() {
     <div class="h2">Famiglia</div>
     <div class="label">Nome famiglia</div><input class="input" id="household" value="${esc(S.settings.household)}">
     <div class="label">Nome della bimba</div><input class="input" id="babyName" value="${esc(S.settings.babyName)}">
-    <div class="label">Nuovo PIN <small>lascia vuoto per non cambiarlo</small></div><input class="input pin" id="newPin" type="password" inputmode="numeric" maxlength="8" placeholder="••••">
     <div style="height:8px"></div><button class="btn ghost sm" style="width:100%" data-act="saveFamily">Salva</button>
+
+    <div class="h2">Sicurezza</div>
+    <div class="switch"><div class="t">PIN di casa<small>Usate almeno 6 cifre. Dopo 5 tentativi sbagliati l'accesso si blocca e vi arriva un avviso.</small></div><button class="btn sm ghost" data-act="pinOpen">Cambia</button></div>
+    <div class="switch"><div class="t">Altri dispositivi<small>Chiude le sessioni aperte su tutti gli altri telefoni e browser</small></div><button class="btn sm ghost" data-act="logoutOthers">Disconnetti</button></div>
 
     <div class="h2">Installa l'app</div>
     <div class="note">${isIOS() ? 'iPhone: apri questo sito con Safari › tocca Condividi › <b>Aggiungi alla schermata Home</b>. Le notifiche push su iPhone funzionano solo dall’app installata.' : 'Android/Chrome: menu ⋮ › <b>Installa app</b> (o "Aggiungi a schermata Home").'}</div>
@@ -804,6 +1037,84 @@ function renderSheet() {
 }
 const now5 = () => toLocalInput(Date.now());
 const SHEETS = {
+  vsetup: {
+    title: d => d.step === 2 ? 'Codice di recupero' : 'Crea l’archivio',
+    body: d => d.step === 2 ? `
+      <div class="note" style="margin-top:0">Se un giorno dimenticate la frase, questo codice è <b>l'unico modo</b> per riaprire l'archivio. Scrivetelo su carta e conservatelo in casa (o in un gestore di password). Non mandatelo per messaggio.</div>
+      <div class="vrec">${d.rec}</div>
+      <button class="btn ghost sm" style="width:100%" data-act="vCopyRec">Copia codice</button>
+      <div class="switch"><div class="t">L'ho scritto e messo al sicuro</div>${toggle('vRecSaved', d.saved)}</div>
+      <div style="height:10px"></div><button class="btn primary" data-act="vSetupDone" ${d.saved ? '' : 'disabled'}>${ICONS.check} Fatto</button>` : `
+      <div class="note" style="margin-top:0">Scegliete una <b>frase segreta</b> che conoscete solo voi due: servirà per aprire l'archivio (dopo potrete usare Face ID). Il consiglio: 4 o più parole a caso, es. <i>gatto pizza lampione nuvola</i>.</div>
+      <div class="label">Frase segreta</div><input class="input" type="password" id="vNew1" autocomplete="new-password" data-bind="sheet.data.p1" data-after="vStrength" value="${esc(d.p1 || '')}">
+      <div class="vstr s${VX.strength(d.p1).score}" id="vStr"><i></i><i></i><i></i><i></i><span>${VX.strength(d.p1).label}</span></div>
+      <div class="label">Ripeti la frase</div><input class="input" type="password" autocomplete="new-password" data-bind="sheet.data.p2" value="${esc(d.p2 || '')}">
+      <div class="switch"><div class="t">Ho capito<small>Se perdiamo sia la frase sia il codice di recupero, i documenti non si possono più aprire: nessuno può recuperarli.</small></div>${toggle('vAck', d.ack)}</div>
+      ${d.busy ? `<div class="note">${esc(d.busy)}</div>` : ''}
+      <div style="height:10px"></div><button class="btn primary" data-act="vSetup" ${d.busy ? 'disabled' : ''}>${ICONS.shield} Crea archivio cifrato</button>`,
+  },
+  vrec: {
+    title: () => 'Codice di recupero',
+    body: d => `
+      <div class="note" style="margin-top:0">Inserisci il codice di recupero che avete salvato quando avete creato l'archivio (20 caratteri, es. ABCD-EFGH-…).</div>
+      <input class="input" data-bind="sheet.data.code" value="${esc(d.code || '')}" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="XXXX-XXXX-XXXX-XXXX-XXXX" style="font-family:ui-monospace,monospace;letter-spacing:.08em">
+      ${d.busy ? `<div class="note">${esc(d.busy)}</div>` : ''}
+      <div style="height:10px"></div><button class="btn primary" data-act="vUnlockRec" ${d.busy ? 'disabled' : ''}>${ICONS.unlock} Apri con il codice</button>
+      <div class="note">Dopo l'apertura potrete impostare una nuova frase da "Sicurezza archivio".</div>
+      <button class="btn danger sm" style="width:100%;margin-top:14px" data-act="vResetOpen">Ho perso anche il codice: elimina l'archivio</button>`,
+  },
+  vreset: {
+    title: () => 'Elimina archivio',
+    body: d => `
+      <div class="note" style="margin-top:0;color:#ff8fa3"><b>Tutti i documenti verranno cancellati per sempre.</b> Usalo solo se avete perso frase e codice di recupero, o se volete ricominciare da zero.</div>
+      <div class="label">PIN dell'app per confermare</div><input class="input pin" type="password" inputmode="numeric" maxlength="12" data-bind="sheet.data.pin" autocomplete="off">
+      <div style="height:10px"></div><button class="btn danger" data-act="vReset">${ICONS.trash} Elimina tutto</button>`,
+  },
+  vpass: {
+    title: () => 'Cambia frase segreta',
+    body: d => `
+      <div class="label">Frase attuale</div><input class="input" type="password" autocomplete="off" data-bind="sheet.data.old" value="${esc(d.old || '')}">
+      <div class="label">Nuova frase</div><input class="input" type="password" autocomplete="new-password" data-bind="sheet.data.p1" data-after="vStrength" value="${esc(d.p1 || '')}">
+      <div class="vstr s${VX.strength(d.p1).score}" id="vStr"><i></i><i></i><i></i><i></i><span>${VX.strength(d.p1).label}</span></div>
+      <div class="label">Ripeti la nuova frase</div><input class="input" type="password" autocomplete="new-password" data-bind="sheet.data.p2" value="${esc(d.p2 || '')}">
+      <div class="note">Comunicala a ${esc(partner().name)} di persona. Face ID e codice di recupero continuano a funzionare.</div>
+      ${d.busy ? `<div class="note">${esc(d.busy)}</div>` : ''}
+      <div style="height:10px"></div><button class="btn primary" data-act="vPassSave" ${d.busy ? 'disabled' : ''}>${ICONS.check} Cambia frase</button>`,
+  },
+  vscan: {
+    title: () => 'Scanner',
+    body: d => `
+      <div class="vpages">${d.pages.map((p, i) => `<div class="vpage"><img src="${p.thumb}" alt=""><span>${i + 1}</span>
+        <div class="vpage-b"><button data-act="vRot" data-i="${i}">↻</button><button data-act="vDelPage" data-i="${i}">${ICONS.trash}</button></div></div>`).join('')}
+        ${d.working ? '<div class="vpage wait">Elaboro…</div>' : ''}
+        <label class="vpage add">${ICONS.camera}<span>Aggiungi pagina</span><input type="file" accept="image/*" capture="environment" id="vScanMore" hidden></label></div>
+      <div class="switch"><div class="t">Migliora documento<small>Bianco e nero ad alto contrasto, come uno scanner. Disattivalo per le foto a colori.</small></div>${toggle('vEnhance', d.enhance)}</div>
+      <div class="note">Inquadra il foglio dall'alto, su un piano scuro e ben illuminato. Le pagine diventano un unico PDF.</div>
+      <div style="height:10px"></div><button class="btn primary" data-act="vScanDone" ${d.pages.length && !d.working ? '' : 'disabled'}>${ICONS.check} Crea PDF (${d.pages.length} ${d.pages.length === 1 ? 'pagina' : 'pagine'})</button>`,
+  },
+  vdoc: {
+    title: d => d.editId ? 'Modifica documento' : 'Nuovo documento',
+    body: d => `
+      ${d.editId ? '' : `<div class="vfile">${ICONS.file}<div><b>${esc(d.name)}</b><small>${fmtSize(d.bytes?.length || 0)} · verrà cifrato sul telefono</small></div></div>`}
+      <div class="label">Titolo</div><input class="input" data-bind="sheet.data.title" value="${esc(d.title || '')}" placeholder="Es. Bolletta luce novembre">
+      <div class="label">Categoria</div>
+      <div class="seg">${DOC_CATS().map(([k, l]) => `<button class="${d.cat === k ? 'on' : ''}" data-act="vPickCat" data-cat="${k}">${esc(l)}</button>`).join('')}</div>
+      <div class="row"><div><div class="label">Data documento</div><input class="input" type="date" data-bind="sheet.data.date" value="${d.date || ''}"></div>
+        <div><div class="label">Importo € <small>opz.</small></div><input class="input" inputmode="decimal" data-bind="sheet.data.amount" value="${esc(d.amount || '')}" placeholder="0,00"></div></div>
+      <div class="label">Scadenza <small>opzionale · es. pagamento, rinnovo polizza</small></div><input class="input" type="date" data-bind="sheet.data.due" value="${d.due || ''}">
+      <div class="label">Note <small>opzionale</small></div><input class="input" data-bind="sheet.data.notes" value="${esc(d.notes || '')}">
+      ${d.busy ? `<div class="note">${ICONS.lock} ${esc(d.busy)}</div>` : ''}
+      <div style="height:14px"></div><button class="btn primary" data-act="vDocSave" ${d.busy ? 'disabled' : ''}>${ICONS.shield} ${d.editId ? 'Salva' : 'Cifra e archivia'}</button>`,
+  },
+  pin: {
+    title: () => 'Cambia PIN',
+    body: d => `
+      <div class="note" style="margin-top:0">Il PIN è condiviso: cambiandolo, anche ${esc(partner().name)} dovrà usare quello nuovo e tutti gli altri dispositivi verranno disconnessi.</div>
+      <div class="label">PIN attuale</div><input class="input pin" type="password" inputmode="numeric" maxlength="12" data-bind="sheet.data.old" autocomplete="off">
+      <div class="label">Nuovo PIN <small>da 6 a 12 cifre</small></div><input class="input pin" type="password" inputmode="numeric" maxlength="12" data-bind="sheet.data.p1" autocomplete="off">
+      <div class="label">Ripeti nuovo PIN</div><input class="input pin" type="password" inputmode="numeric" maxlength="12" data-bind="sheet.data.p2" autocomplete="off">
+      <div style="height:10px"></div><button class="btn primary" data-act="savePin">${ICONS.check} Cambia PIN</button>`,
+  },
   feed: {
     title: () => 'Pasto',
     body: d => `
@@ -976,7 +1287,7 @@ const A = {
   logout() { if (confirm('Uscire da questo dispositivo?')) logout(); },
 
   // navigazione
-  tab(d) { go(d.tab); if (d.tab === 'mappa') closePopup(); },
+  tab(d) { go(d.tab); if (d.tab === 'mappa') closePopup(); if (d.tab === 'archivio') vaultEnter(); },
   sub(d) { ui.sub = d.sub; renderPanel(false); },
   backList() { go('missioni', 'list'); },
   openMission(d) { openMission(d.id); },
@@ -1204,6 +1515,185 @@ const A = {
   },
   navRemember() { ui.navRemember = !ui.navRemember; renderSheet(); },
   setNavApp(d) { if (d.app === 'ask') localStorage.removeItem('navApp'); else localStorage.setItem('navApp', d.app); renderPanel(true); },
+  // archivio
+  vSetupOpen() { openSheet('vsetup', { step: 1, p1: '', p2: '', ack: false }); },
+  vAck() { ui.sheet.data.ack = !ui.sheet.data.ack; renderSheet(); },
+  async vSetup() {
+    const d = ui.sheet.data;
+    if ((d.p1 || '').length < 10 || VX.strength(d.p1).score < 2) return toast('FRASE TROPPO DEBOLE', 'Almeno 10 caratteri: meglio 4 parole a caso', 'err');
+    if (d.p1 !== d.p2) return toast('LE FRASI NON COINCIDONO', '', 'err');
+    if (!d.ack) return toast('CONFERMA', 'Spunta "Ho capito" per proseguire', 'err');
+    d.busy = 'Genero le chiavi…'; renderSheet();
+    try {
+      const mk = VX.rand(32), rec = VX.recoveryCode();
+      const kdf = { salt: VX.b64e(VX.rand(16)), iter: VX.KDF_ITER }, rk = { salt: VX.b64e(VX.rand(16)), iter: 200000 };
+      const a = await VX.deriveSecret(d.p1, kdf.salt, kdf.iter), b = await VX.deriveSecret(VX.normRec(rec), rk.salt, rk.iter);
+      const r = await api('POST', '/api/vault/setup', { kdf, wrapped: await VX.wrap(a.kek, mk), authKey: a.authKey, rec: { ...rk, wrapped: await VX.wrap(b.kek, mk), authKey: b.authKey } });
+      await VX.setMaster(mk); mk.fill(0);
+      VS.vtoken = r.vtoken; VS.docs = []; VS.log = []; VS.usage = { used: 0, cap: 1 };
+      ui.sheet.data = { step: 2, rec, saved: false };
+      renderSheet();
+      vaultEnter(); loadDocs().catch(() => {});
+    } catch (e) { d.busy = ''; renderSheet(); }
+  },
+  vRecSaved() { ui.sheet.data.saved = !ui.sheet.data.saved; renderSheet(); },
+  async vCopyRec() { try { await navigator.clipboard.writeText(ui.sheet.data.rec); toast('COPIATO', 'Incollalo in un posto sicuro, non in chat'); } catch { toast('COPIA NON RIUSCITA', 'Scrivilo a mano', 'err'); } },
+  vSetupDone() { closeSheet(); toast('ARCHIVIO PRONTO', VX.passkeySupported() ? 'Da "Sicurezza archivio" puoi attivare Face ID' : ''); renderPanel(true); },
+  async vUnlock() {
+    const pass = $('#vPass')?.value || '';
+    if (!pass) return;
+    VS.busy = 'Verifica…'; VS.err = ''; renderPanel(true);
+    try {
+      const { kdf } = VS.info;
+      const k = await VX.deriveSecret(pass, kdf.salt, kdf.iter);
+      const r = await fetch('/api/vault/unlock', { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token }, body: JSON.stringify({ method: 'pass', authKey: k.authKey }) });
+      const j = await r.json();
+      if (!r.ok) { VS.err = j.error; if (j.wait) VS.info.wait = j.wait; sfx.fail?.(); }
+      else await afterUnlock(k.kek, j);
+    } catch (e) { VS.err = 'Errore: ' + e.message; }
+    VS.busy = ''; renderPanel(true);
+  },
+  async vUnlockDev() {
+    const dev = VS.info.devices.find(d => d.id === localStorage.getItem('vaultDev'));
+    if (!dev) return;
+    VS.busy = 'Face ID…'; VS.err = ''; renderPanel(true);
+    try {
+      const k = await VX.passkeyUnlock(dev);
+      const r = await fetch('/api/vault/unlock', { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token }, body: JSON.stringify({ method: 'dev', devId: dev.id, authKey: k.authKey }) });
+      const j = await r.json();
+      if (!r.ok) VS.err = j.error; else await afterUnlock(k.kek, j);
+    } catch (e) { VS.err = e.name === 'NotAllowedError' ? 'Face ID annullato' : e.message; }
+    VS.busy = ''; renderPanel(true);
+  },
+  vRecOpen() { openSheet('vrec', { code: '' }); },
+  async vUnlockRec() {
+    const d = ui.sheet.data, code = VX.normRec(d.code);
+    if (code.length !== 20) return toast('CODICE NON VALIDO', 'Sono 20 caratteri', 'err');
+    d.busy = 'Verifica…'; renderSheet();
+    try {
+      const k = await VX.deriveSecret(code, VS.info.rec.salt, VS.info.rec.iter);
+      const r = await fetch('/api/vault/unlock', { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token }, body: JSON.stringify({ method: 'rec', authKey: k.authKey }) });
+      const j = await r.json();
+      if (!r.ok) { d.busy = ''; renderSheet(); return toast('CODICE ERRATO', j.error, 'err'); }
+      await afterUnlock(k.kek, j);
+      closeSheet(); ui.vSecOpen = true; renderPanel(true);
+      toast('ARCHIVIO APERTO', 'Ora imposta una nuova frase da "Cambia frase"');
+    } catch (e) { d.busy = ''; renderSheet(); }
+  },
+  vResetOpen() { openSheet('vreset', { pin: '' }); },
+  async vReset() {
+    if (!confirm('Eliminare per sempre tutti i documenti dell’archivio?')) return;
+    await api('POST', '/api/vault/reset', { pin: ui.sheet.data.pin });
+    VX.closeMaster(); VS.vtoken = null; VS.docs = null; localStorage.removeItem('vaultDev');
+    closeSheet(); await vaultEnter(); toast('ARCHIVIO ELIMINATO', '');
+  },
+  vLock() { lockVault('Chiuso'); },
+  vCat(d) { VS.cat = d.cat; renderPanel(true); },
+  vSecToggle() { ui.vSecOpen = !ui.vSecOpen; renderPanel(true); },
+  vOpen(d) { openViewer(d.id); },
+  vClose() { closeViewer(); },
+  async vShare(d) {
+    const doc = VS.docs.find(x => x.id === d.id), bytes = VS.view?.bytes;
+    if (!doc || !bytes) return toast('ATTENDI', 'Il documento si sta ancora decifrando');
+    const name = doc.m.name || 'documento', file = new File([bytes], name, { type: doc.m.mime || 'application/octet-stream' });
+    if (navigator.canShare?.({ files: [file] })) { try { await navigator.share({ files: [file] }); } catch {} return; }
+    const url = URL.createObjectURL(file), a = document.createElement('a'); a.href = url; a.download = name; document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 30000);
+  },
+  vEdit(d) {
+    const doc = VS.docs.find(x => x.id === d.id); if (!doc) return;
+    closeViewer();
+    openSheet('vdoc', { editId: doc.id, ...doc.m });
+  },
+  async vDel(d) {
+    const doc = VS.docs.find(x => x.id === d.id);
+    if (!doc || !confirm(`Eliminare "${doc.m.title}" dall'archivio?`)) return;
+    await vaultApi('DELETE', '/api/vault/docs/' + d.id);
+    VS.docs = VS.docs.filter(x => x !== doc); if (VS.usage) VS.usage.used -= doc.size || 0; closeViewer(); renderPanel(true); toast('ELIMINATO', doc.m.title);
+  },
+  vPickCat(d) { ui.sheet.data.cat = d.cat; renderSheet(); },
+  async vDocSave() {
+    const d = ui.sheet.data;
+    if (!(d.title || '').trim()) return toast('MANCA IL TITOLO', '', 'err');
+    try {
+      if (d.editId) {
+        const doc = VS.docs.find(x => x.id === d.editId);
+        const m = { ...doc.m, title: d.title.trim(), cat: d.cat, date: d.date, amount: d.amount, due: d.due, notes: d.notes };
+        await vaultApi('PATCH', '/api/vault/docs/' + doc.id, { meta: await VX.encMeta(m, doc.id) });
+        doc.m = m;
+      } else await saveDocument(d);
+      closeSheet(); renderPanel(true); toast('ARCHIVIATO', `${d.title} · cifrato`);
+    } catch (e) { d.busy = ''; renderSheet(); }
+  },
+  async vRot(d) { const s = ui.sheet.data, p = s.pages[d.i]; p.rot = (p.rot + 90) % 360; s.working = true; renderSheet(); await scanRender(p, s.enhance); s.working = false; renderSheet(); },
+  vDelPage(d) { ui.sheet.data.pages.splice(d.i, 1); renderSheet(); },
+  async vEnhance() {
+    const s = ui.sheet.data; s.enhance = !s.enhance; s.working = true; renderSheet();
+    for (const p of s.pages) await scanRender(p, s.enhance);
+    s.working = false; renderSheet();
+  },
+  async vScanDone() {
+    const s = ui.sheet.data; s.working = true; renderSheet();
+    const pages = [];
+    for (const p of s.pages) pages.push({ jpeg: await VX.canvasJpeg(p.canvas), w: p.canvas.width, h: p.canvas.height });
+    const pdf = VX.makePdf(pages);
+    const day = todayStr();
+    openSheet('vdoc', { bytes: pdf, name: `Scansione ${day}.pdf`, mime: 'application/pdf', title: '', cat: VS.cat || 'altro', date: day, amount: '', due: '', notes: '' });
+  },
+  async vDevOn() {
+    try {
+      const r = await VX.passkeyCreate(me().name);
+      const name = (isIOS() ? 'iPhone' : 'Dispositivo') + ' di ' + me().name;
+      const j = await vaultApi('POST', '/api/vault/devices', { name, ...r });
+      localStorage.setItem('vaultDev', j.id);
+      await vaultEnter(); await loadDocs(); renderPanel(true);
+      toast('FACE ID ATTIVO', 'La prossima volta apri l’archivio col viso');
+    } catch (e) { if (e.message !== 'bloccato') toast('FACE ID NON ATTIVATO', e.name === 'NotAllowedError' ? 'Operazione annullata' : e.message, 'err', 6000); }
+  },
+  async vDevOff(d) {
+    if (!confirm('Disattivare Face ID per l’archivio su questo dispositivo?')) return;
+    await api('DELETE', '/api/vault/devices/' + d.id);
+    if (localStorage.getItem('vaultDev') === d.id) localStorage.removeItem('vaultDev');
+    await vaultEnter();
+  },
+  vPassOpen() { openSheet('vpass', { old: '', p1: '', p2: '' }); },
+  async vPassSave() {
+    const d = ui.sheet.data;
+    if ((d.p1 || '').length < 10 || VX.strength(d.p1).score < 2) return toast('FRASE TROPPO DEBOLE', 'Almeno 10 caratteri: meglio 4 parole a caso', 'err');
+    if (d.p1 !== d.p2) return toast('LE FRASI NON COINCIDONO', '', 'err');
+    d.busy = 'Verifica…'; renderSheet();
+    try {
+      const o = await VX.deriveSecret(d.old || '', VS.info.kdf.salt, VS.info.kdf.iter);
+      const r = await fetch('/api/vault/unlock', { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token }, body: JSON.stringify({ method: 'pass', authKey: o.authKey }) });
+      if (!r.ok) { d.busy = ''; renderSheet(); return toast('FRASE ATTUALE ERRATA', (await r.json()).error, 'err'); }
+      const kdf = { salt: VX.b64e(VX.rand(16)), iter: VX.KDF_ITER };
+      const n = await VX.deriveSecret(d.p1, kdf.salt, kdf.iter);
+      await vaultApi('POST', '/api/vault/passphrase', { kdf, wrapped: await VX.wrap(n.kek, VX.masterRaw()), authKey: n.authKey });
+      VS.info.kdf = kdf; closeSheet(); toast('FRASE CAMBIATA', `Dilla a ${partner().name} di persona`);
+    } catch (e) { d.busy = ''; renderSheet(); }
+  },
+  async vNewRec() {
+    if (!confirm('Generare un nuovo codice di recupero? Quello vecchio smetterà di funzionare.')) return;
+    const rec = VX.recoveryCode(), rk = { salt: VX.b64e(VX.rand(16)), iter: 200000 };
+    const b = await VX.deriveSecret(VX.normRec(rec), rk.salt, rk.iter);
+    await vaultApi('POST', '/api/vault/recovery', { ...rk, wrapped: await VX.wrap(b.kek, VX.masterRaw()), authKey: b.authKey });
+    VS.info.rec = rk;
+    openSheet('vsetup', { step: 2, rec, saved: false });
+  },
+  // sicurezza app
+  pinOpen() { openSheet('pin', { old: '', p1: '', p2: '' }); },
+  async savePin() {
+    const d = ui.sheet.data;
+    if (!/^\d{6,12}$/.test(d.p1 || '')) return toast('PIN NON VALIDO', 'Da 6 a 12 cifre', 'err');
+    if (d.p1 !== d.p2) return toast('I PIN NON COINCIDONO', '', 'err');
+    await api('POST', '/api/pin', { oldPin: d.old, newPin: d.p1 });
+    closeSheet(); toast('PIN CAMBIATO', 'Gli altri dispositivi sono stati disconnessi');
+  },
+  async logoutOthers() {
+    if (!confirm('Disconnettere tutti gli altri telefoni e browser (anche quelli di ' + partner().name + ')?')) return;
+    const r = await api('POST', '/api/logout-others');
+    toast('FATTO', `${r.n} sessioni chiuse`);
+  },
   toggleLog() { ui.logOpen = !ui.logOpen; renderPanel(true); },
   toggleQa() { ui.qaOpen = !ui.qaOpen; renderPanel(true); },
   toggleQaHow() { ui.qaHow = !ui.qaHow; renderPanel(true); },
@@ -1238,8 +1728,8 @@ const A = {
   async saveName() { const n = $('#myName').value.trim(); if (!n) return; await api('PATCH', '/api/users/' + S.me, { name: n }); toast('SALVATO', n); },
   async setColor(d) { await api('PATCH', '/api/users/' + S.me, { color: d.c }); },
   async saveFamily() {
-    await api('PATCH', '/api/settings', { household: $('#household').value, babyName: $('#babyName').value, newPin: $('#newPin').value || undefined });
-    toast('SALVATO', $('#newPin').value ? 'PIN aggiornato' : '');
+    await api('PATCH', '/api/settings', { household: $('#household').value, babyName: $('#babyName').value });
+    toast('SALVATO', '');
   },
   async delPlace(d) { if (!confirm('Eliminare il luogo?')) return; await api('DELETE', '/api/places/' + d.id); await refresh(); },
   async savePlaceSheet() {
@@ -1286,6 +1776,8 @@ const AFTER = {
   sheet: () => {},
   sheetAmount: () => { const i = $('#amountInput'); if (i) i.value = ui.sheet.data.amount; },
   saveRadius: () => { api('PATCH', '/api/settings', { radius: ui.settings.radius }); S.settings.radius = ui.settings.radius; delete ui.settings; },
+  vsearch: () => { VS.q = ui.vs?.q || ''; const l = $('#vlist'); if (l) l.innerHTML = vaultList(); },
+  vStrength: () => { const el = $('#vStr'), st = VX.strength(ui.sheet?.data?.p1); if (el) { el.className = 'vstr s' + st.score; el.querySelector('span').textContent = st.label; } },
   savePronoun: () => { api('PATCH', '/api/users/' + S.me, { pronoun: ui._pronoun }); me().pronoun = ui._pronoun; },
 };
 function medData(mt, time) {
@@ -1321,6 +1813,20 @@ document.addEventListener('input', e => {
 });
 document.addEventListener('change', e => { if (e.target.tagName === 'SELECT' && e.target.dataset.bind) e.target.dispatchEvent(new Event('input', { bubbles: true })); });
 document.addEventListener('keydown', e => { if (e.key === 'Enter' && e.target.id === 'pinInput') A.doLogin(); });
+document.addEventListener('keydown', e => { if (e.key === 'Enter' && e.target.id === 'vPass') A.vUnlock(); });
+// archivio: file scelti / foto scattate
+document.addEventListener('change', e => {
+  const t = e.target, f = t.files?.[0];
+  if (t.id === 'vFile') pickedFile(f).catch(err => toast('ERRORE', err.message, 'err'));
+  if (t.id === 'vScanFirst' || t.id === 'vScanMore') scanAdd(f).catch(err => toast('ERRORE', err.message, 'err'));
+});
+// archivio: si richiude da solo dopo 5 minuti senza attività o 1 minuto fuori dall'app
+['pointerdown', 'keydown', 'scroll'].forEach(ev => document.addEventListener(ev, () => { VS.lastAct = Date.now(); }, { capture: true, passive: true }));
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) VS.hiddenAt = Date.now();
+  else if (VX.isOpen() && VS.hiddenAt && Date.now() - VS.hiddenAt > 60000) lockVault('Richiuso mentre eri fuori dall’app');
+});
+setInterval(() => { if (VX.isOpen() && Date.now() - VS.lastAct > VAULT_IDLE) lockVault('Richiuso per inattività'); }, 15000);
 
 // =====================================================================  MAPPA
 let map = null;
@@ -1389,9 +1895,6 @@ function syncMarkers() {
   const covered = p => spots.some(q => haversine(p, q) < 40);
   syncMyPlaces(covered);
   hideCoveredPois();
-  // appuntamenti nei prossimi 7 giorni
-  for (const e of S.events) if (e.place && e.start > Date.now() - 3600000 && e.start < Date.now() + 7 * 86400000)
-    setMarker('e:' + e.id, [e.place.lng, e.place.lat], e.title + e.start, () => mkBlip('cal', 'event', `${e.title} · ${fmtDay(e.start)} ${fmtTime(e.start)}`), () => { go('calendario'); A.editEvent({ id: e.id }, null, { target: document.body }); }, 'center');
   // missioni attive
   for (const m of S.missions) {
     if (m.status !== 'attiva') continue;

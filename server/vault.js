@@ -1,0 +1,233 @@
+// Archivio documenti cifrato end-to-end.
+// Il server NON vede mai i documenti né la frase segreta: riceve solo byte cifrati dal telefono
+// (AES-GCM 256) e una "chiave di accesso" derivata dalla frase, di cui conserva solo l'hash scrypt.
+// La chiave che decifra i documenti si ricava solo dalla frase (o dal codice di recupero, o da Face ID)
+// e resta nella memoria del telefono finché l'archivio è aperto.
+const crypto = require('crypto');
+const express = require('express');
+
+const B64 = /^[A-Za-z0-9+/=_-]+$/;
+const HEX32 = /^[a-f0-9]{32}$/;
+const MAX_FILE = 40 * 1024 * 1024;
+const CAP = (Number(process.env.VAULT_MAX_MB) || 400) * 1024 * 1024;
+const IDLE = 10 * 60 * 1000;      // la sessione dell'archivio scade dopo 10 min senza attività
+const ABS = 2 * 60 * 60 * 1000;   // e comunque dopo 2 ore
+
+const b64 = (s, max = 4096) => typeof s === 'string' && s.length > 0 && s.length <= max && B64.test(s);
+const scrypt = (key, salt) => crypto.scryptSync(Buffer.from(key, 'base64'), salt, 32, { N: 16384, r: 8, p: 1 });
+function authRecord(authKey) {
+  const salt = crypto.randomBytes(16).toString('hex');
+  return { salt, hash: scrypt(authKey, salt).toString('hex') };
+}
+function authOk(rec, authKey) {
+  if (!rec || !b64(authKey, 200)) return false;
+  return crypto.timingSafeEqual(scrypt(authKey, rec.salt), Buffer.from(rec.hash, 'hex'));
+}
+const kdfOk = k => k && b64(k.salt, 100) && Number.isInteger(k.iter) && k.iter >= 100000 && k.iter <= 5000000;
+
+module.exports = function mountVault(app, ctx) {
+  const { auth, persist, push, other, store, limited, fail, succeed, waitMsg, checkPin } = ctx;
+  const db = () => ctx.db();
+  const now = () => Date.now();
+  const V = () => {
+    const d = db();
+    if (!d.vault) d.vault = { setup: false, docs: [], devices: [], log: [] };
+    return d.vault;
+  };
+  const sessions = new Map(); // hash(vtoken) -> {u, exp, abs}
+  const pending = new Map();  // blob caricato ma non ancora collegato: id -> {size, ts, u}
+  const th = t => crypto.createHash('sha256').update(String(t)).digest('hex');
+
+  function log(u, a, d) {
+    const v = V();
+    v.log.unshift({ ts: now(), u, a, d: d || '' });
+    v.log = v.log.slice(0, 300);
+  }
+  function openSession(u) {
+    const t = crypto.randomBytes(32).toString('hex');
+    sessions.set(th(t), { u, exp: now() + IDLE, abs: now() + ABS });
+    return t;
+  }
+  function vauth(req, res, next) {
+    const s = sessions.get(th(req.headers['x-vault'] || ''));
+    if (!s || s.u !== req.userId || s.exp < now() || s.abs < now()) return res.status(423).json({ error: 'Archivio bloccato', locked: true });
+    s.exp = now() + IDLE;
+    next();
+  }
+  setInterval(() => { for (const [k, s] of sessions) if (s.exp < now() || s.abs < now()) sessions.delete(k); }, 60000).unref();
+  const used = () => V().docs.reduce((a, d) => a + (d.size || 0), 0) + [...pending.values()].reduce((a, p) => a + p.size, 0);
+  const notifyBoth = body => { for (const u of db().users) push(u.id, { kind: 'security', tag: 'sec-vault', title: 'ARCHIVIO · SICUREZZA', body }); };
+
+  // ------------------------------------------------ stato pubblico (niente di segreto)
+  app.get('/api/vault/info', auth, (req, res) => {
+    const v = V();
+    res.json({
+      setup: !!v.setup,
+      kdf: v.setup ? v.kdf : null,
+      rec: v.setup && v.rec ? { salt: v.rec.salt, iter: v.rec.iter } : null,
+      devices: (v.devices || []).filter(d => d.userId === req.userId).map(d => ({ id: d.id, name: d.name, credId: d.credId, prfSalt: d.prfSalt, created: d.created })),
+      wait: limited('vault:' + req.userId) || limited('vaultip:' + req.ip),
+    });
+  });
+
+  // ------------------------------------------------ creazione
+  app.post('/api/vault/setup', auth, (req, res) => {
+    const v = V(), b = req.body || {};
+    if (v.setup) return res.status(400).json({ error: 'Archivio già creato' });
+    if (!kdfOk(b.kdf) || !b64(b.wrapped, 300) || !b64(b.authKey, 200) || !b.rec || !kdfOk(b.rec) || !b64(b.rec.wrapped, 300) || !b64(b.rec.authKey, 200))
+      return res.status(400).json({ error: 'Dati non validi' });
+    Object.assign(v, {
+      setup: true, created: now(), by: req.userId,
+      kdf: { salt: b.kdf.salt, iter: b.kdf.iter }, wrapped: b.wrapped, auth: authRecord(b.authKey),
+      rec: { salt: b.rec.salt, iter: b.rec.iter, wrapped: b.rec.wrapped, auth: authRecord(b.rec.authKey) },
+      docs: [], devices: [], log: [],
+    });
+    log(req.userId, 'setup');
+    persist();
+    push(other(req.userId).id, { kind: 'security', tag: 'sec-vault', title: 'ARCHIVIO', body: `${req.user.name} ha creato l'archivio documenti. Chiedigli la frase segreta di persona, non per messaggio.` });
+    res.json({ vtoken: openSession(req.userId) });
+  });
+
+  // ------------------------------------------------ sblocco
+  app.post('/api/vault/unlock', auth, (req, res) => {
+    const v = V(), b = req.body || {};
+    if (!v.setup) return res.status(400).json({ error: 'Archivio non creato' });
+    const wait = limited('vault:' + req.userId) || limited('vaultip:' + req.ip);
+    if (wait) return res.status(429).json({ error: `Troppi tentativi sbagliati. Riprova tra ${waitMsg(wait)}.`, wait });
+    let rec, wrapped, dev;
+    if (b.method === 'rec') { rec = v.rec.auth; wrapped = v.rec.wrapped; }
+    else if (b.method === 'dev') { dev = v.devices.find(d => d.id === b.devId && d.userId === req.userId); rec = dev?.auth; wrapped = dev?.wrapped; }
+    else { rec = v.auth; wrapped = v.wrapped; }
+    if (!authOk(rec, b.authKey)) {
+      const n = fail('vault:' + req.userId, 60); fail('vaultip:' + req.ip, 60);
+      log(req.userId, 'fail', b.method || 'pass');
+      persist();
+      if (n === 3 || n === 6 || n >= 10) notifyBoth(`${n} tentativi sbagliati di aprire l'archivio dall'account di ${req.user.name}.`);
+      const left = limited('vault:' + req.userId);
+      return res.status(401).json({ error: left ? `Frase errata. Archivio bloccato per ${waitMsg(left)}.` : 'Frase errata', wait: left });
+    }
+    succeed('vault:' + req.userId); succeed('vaultip:' + req.ip);
+    if (dev) dev.lastUsed = now();
+    log(req.userId, 'unlock', b.method || 'pass');
+    persist();
+    res.json({ vtoken: openSession(req.userId), wrapped });
+  });
+  app.post('/api/vault/lock', auth, (req, res) => { sessions.delete(th(req.headers['x-vault'] || '')); res.json({ ok: true }); });
+
+  // ------------------------------------------------ documenti
+  app.get('/api/vault/docs', auth, vauth, (req, res) => {
+    const v = V();
+    res.json({ docs: v.docs, log: v.log.slice(0, 100), usage: { used: used(), cap: CAP } });
+  });
+  app.post('/api/vault/blob/:id', auth, vauth, express.raw({ type: 'application/octet-stream', limit: MAX_FILE }), async (req, res) => {
+    const id = req.params.id;
+    if (!HEX32.test(id) || !Buffer.isBuffer(req.body) || req.body.length < 29) return res.status(400).json({ error: 'File non valido' });
+    if (pending.has(id) || V().docs.some(d => d.fileId === id)) return res.status(409).json({ error: 'Già presente' });
+    if (used() + req.body.length > CAP) return res.status(413).json({ error: 'Spazio dell’archivio esaurito' });
+    try { await store.putBlob(id, req.body); } catch (e) { console.error('blob', e); return res.status(500).json({ error: 'Salvataggio non riuscito' }); }
+    pending.set(id, { size: req.body.length, ts: now(), u: req.userId });
+    res.json({ ok: true, size: req.body.length });
+  });
+  app.post('/api/vault/docs', auth, vauth, (req, res) => {
+    const v = V(), b = req.body || {};
+    if (!HEX32.test(b.id || '') || !b64(b.meta, 24000) || !HEX32.test(b.fileId || '')) return res.status(400).json({ error: 'Dati non validi' });
+    const p = pending.get(b.fileId);
+    if (!p || p.u !== req.userId) return res.status(400).json({ error: 'File non caricato' });
+    if (v.docs.some(d => d.id === b.id)) return res.status(409).json({ error: 'Già presente' });
+    pending.delete(b.fileId);
+    const doc = { id: b.id, by: req.userId, ts: now(), updated: now(), meta: b.meta, fileId: b.fileId, size: p.size };
+    v.docs.unshift(doc);
+    log(req.userId, 'add', doc.id);
+    persist();
+    res.json(doc);
+  });
+  app.patch('/api/vault/docs/:id', auth, vauth, (req, res) => {
+    const d = V().docs.find(x => x.id === req.params.id), b = req.body || {};
+    if (!d) return res.status(404).end();
+    if (!b64(b.meta, 24000)) return res.status(400).json({ error: 'Dati non validi' });
+    d.meta = b.meta; d.updated = now();
+    log(req.userId, 'edit', d.id);
+    persist();
+    res.json(d);
+  });
+  app.delete('/api/vault/docs/:id', auth, vauth, async (req, res) => {
+    const v = V(), d = v.docs.find(x => x.id === req.params.id);
+    if (!d) return res.status(404).end();
+    v.docs = v.docs.filter(x => x !== d);
+    await store.delBlob(d.fileId).catch(() => {});
+    log(req.userId, 'delete', d.id);
+    persist();
+    res.json({ ok: true });
+  });
+  app.get('/api/vault/blob/:id', auth, vauth, async (req, res) => {
+    const d = V().docs.find(x => x.fileId === req.params.id);
+    if (!d) return res.status(404).end();
+    const buf = await store.getBlob(d.fileId).catch(() => null);
+    if (!buf) return res.status(404).json({ error: 'File mancante' });
+    log(req.userId, 'open', d.id);
+    persist();
+    res.set({ 'Content-Type': 'application/octet-stream', 'Cache-Control': 'no-store' }).send(buf);
+  });
+
+  // ------------------------------------------------ chiavi
+  app.post('/api/vault/passphrase', auth, vauth, (req, res) => {
+    const v = V(), b = req.body || {};
+    if (!kdfOk(b.kdf) || !b64(b.wrapped, 300) || !b64(b.authKey, 200)) return res.status(400).json({ error: 'Dati non validi' });
+    Object.assign(v, { kdf: { salt: b.kdf.salt, iter: b.kdf.iter }, wrapped: b.wrapped, auth: authRecord(b.authKey) });
+    log(req.userId, 'pass');
+    persist();
+    push(other(req.userId).id, { kind: 'security', tag: 'sec-vault', title: 'ARCHIVIO · SICUREZZA', body: `${req.user.name} ha cambiato la frase segreta dell'archivio.` });
+    res.json({ ok: true });
+  });
+  app.post('/api/vault/recovery', auth, vauth, (req, res) => {
+    const v = V(), b = req.body || {};
+    if (!kdfOk(b) || !b64(b.wrapped, 300) || !b64(b.authKey, 200)) return res.status(400).json({ error: 'Dati non validi' });
+    v.rec = { salt: b.salt, iter: b.iter, wrapped: b.wrapped, auth: authRecord(b.authKey) };
+    log(req.userId, 'rec');
+    persist();
+    push(other(req.userId).id, { kind: 'security', tag: 'sec-vault', title: 'ARCHIVIO · SICUREZZA', body: `${req.user.name} ha generato un nuovo codice di recupero dell'archivio: quello vecchio non vale più.` });
+    res.json({ ok: true });
+  });
+  app.post('/api/vault/devices', auth, vauth, (req, res) => {
+    const v = V(), b = req.body || {};
+    if (!b64(b.credId, 1500) || !b64(b.prfSalt, 100) || !b64(b.wrapped, 300) || !b64(b.authKey, 200)) return res.status(400).json({ error: 'Dati non validi' });
+    const dev = { id: crypto.randomBytes(8).toString('hex'), userId: req.userId, name: String(b.name || 'iPhone').slice(0, 40), credId: b.credId, prfSalt: b.prfSalt, wrapped: b.wrapped, auth: authRecord(b.authKey), created: now() };
+    v.devices.push(dev);
+    log(req.userId, 'device', dev.name);
+    persist();
+    res.json({ id: dev.id });
+  });
+  app.delete('/api/vault/devices/:id', auth, (req, res) => {
+    const v = V();
+    v.devices = v.devices.filter(d => !(d.id === req.params.id && d.userId === req.userId));
+    log(req.userId, 'undevice');
+    persist();
+    res.json({ ok: true });
+  });
+
+  // ------------------------------------------------ azzeramento (frase e codice persi): richiede il PIN di casa
+  app.post('/api/vault/reset', auth, async (req, res) => {
+    const wait = limited('pin:' + req.userId);
+    if (wait) return res.status(429).json({ error: `Troppi tentativi. Riprova tra ${waitMsg(wait)}.` });
+    if (!checkPin((req.body || {}).pin)) { fail('pin:' + req.userId); return res.status(401).json({ error: 'PIN errato' }); }
+    succeed('pin:' + req.userId);
+    const v = V();
+    for (const d of v.docs) await store.delBlob(d.fileId).catch(() => {});
+    db().vault = { setup: false, docs: [], devices: [], log: [{ ts: now(), u: req.userId, a: 'reset', d: String(v.docs.length) }] };
+    sessions.clear();
+    persist();
+    notifyBoth(`${req.user.name} ha eliminato l'archivio documenti (${v.docs.length} documenti).`);
+    res.json({ ok: true });
+  });
+
+  // pulizia dei file caricati ma mai collegati a un documento
+  async function cleanup() {
+    try {
+      const refs = new Set(V().docs.map(d => d.fileId));
+      for (const [id, p] of pending) if (now() - p.ts > 3600000) { pending.delete(id); await store.delBlob(id); }
+      for (const b of await store.listBlobs()) if (!refs.has(b.id) && !pending.has(b.id) && now() - b.created > 3600000) await store.delBlob(b.id);
+    } catch (e) { console.error('vault cleanup', e.message); }
+  }
+  setTimeout(cleanup, 30000).unref();
+  setInterval(cleanup, 3600000).unref();
+};

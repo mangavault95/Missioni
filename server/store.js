@@ -7,6 +7,7 @@ const path = require('path');
 function fileStore(dir) {
   fs.mkdirSync(dir, { recursive: true });
   const file = path.join(dir, 'db.json');
+  const bdir = path.join(dir, 'blobs');
   return {
     kind: 'file:' + file,
     async load() {
@@ -17,6 +18,13 @@ function fileStore(dir) {
       fs.writeFileSync(tmp, JSON.stringify(doc));
       fs.renameSync(tmp, file);
     },
+    // file cifrati dell'archivio (già cifrati dal telefono: qui sono byte illeggibili)
+    async putBlob(id, buf) { fs.mkdirSync(bdir, { recursive: true }); fs.writeFileSync(path.join(bdir, id), buf); },
+    async getBlob(id) { try { return fs.readFileSync(path.join(bdir, id)); } catch { return null; } },
+    async delBlob(id) { try { fs.unlinkSync(path.join(bdir, id)); } catch {} },
+    async listBlobs() {
+      try { return fs.readdirSync(bdir).map(id => { const st = fs.statSync(path.join(bdir, id)); return { id, size: st.size, created: st.mtimeMs }; }); } catch { return []; }
+    },
   };
 }
 
@@ -26,7 +34,8 @@ function pgStore(url) {
     connectionString: url,
     ssl: /localhost|127\.0\.0\.1/.test(url) ? false : { rejectUnauthorized: false },
   });
-  let ready = pool.query('CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v JSONB NOT NULL)');
+  let ready = pool.query('CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v JSONB NOT NULL)')
+    .then(() => pool.query('CREATE TABLE IF NOT EXISTS blobs (id TEXT PRIMARY KEY, data BYTEA NOT NULL, created BIGINT NOT NULL)'));
   return {
     kind: 'postgres',
     async load() {
@@ -49,6 +58,10 @@ function pgStore(url) {
         [JSON.stringify(doc)]
       );
     },
+    async putBlob(id, buf) { await ready; await pool.query('INSERT INTO blobs (id, data, created) VALUES ($1, $2, $3)', [id, buf, Date.now()]); },
+    async getBlob(id) { await ready; const r = await pool.query('SELECT data FROM blobs WHERE id=$1', [id]); return r.rows[0] ? r.rows[0].data : null; },
+    async delBlob(id) { await ready; await pool.query('DELETE FROM blobs WHERE id=$1', [id]); },
+    async listBlobs() { await ready; const r = await pool.query('SELECT id, octet_length(data) AS size, created FROM blobs'); return r.rows.map(x => ({ id: x.id, size: Number(x.size), created: Number(x.created) })); },
   };
 }
 
