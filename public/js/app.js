@@ -7,6 +7,7 @@ import {
 } from './util.js';
 import { sfx } from './sfx.js';
 import * as VX from './vault.js';
+import * as DV from './docview.js';
 
 // =====================================================================  stato
 let S = null;                         // stato dal server
@@ -714,7 +715,10 @@ const fmtDate = s => { if (!s) return ''; const [y, m, d] = s.split('-'); return
 const isoDay = t => { const d = new Date(t); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
 const todayStr = () => isoDay(Date.now());
 const LOG_TXT = { setup: 'ha creato l’archivio', unlock: 'ha aperto l’archivio', fail: 'tentativo con frase errata', add: 'ha aggiunto', edit: 'ha modificato', delete: 'ha eliminato', open: 'ha visualizzato', pass: 'ha cambiato la frase segreta', rec: 'ha rigenerato il codice di recupero', device: 'ha attivato Face ID su', undevice: 'ha disattivato Face ID su un dispositivo', reset: 'ha azzerato l’archivio', trash: 'ha spostato nel cestino', restore: 'ha ripristinato dal cestino', resetreq: 'ha chiesto di azzerare l’archivio (tra 72 ore)', resetcancel: 'ha annullato l’azzeramento', folders: 'ha riorganizzato le cartelle', move: 'ha spostato o rinominato documenti' };
-const OCRABLE = m => m.mime === 'application/pdf' || (m.mime || '').startsWith('image/');
+// tipi il cui testo si legge in sottofondo (OCR o contenuto di firme/pacchetti)
+const OCRABLE = m => m.mime === 'application/pdf' || (m.mime || '').startsWith('image/') || /pkcs7/.test(m.mime || '') || /\.(p7m|pages|numbers|key)$/i.test(m.name || '');
+// documenti già caricati e segnati "senza testo": un nuovo tentativo (una volta) con i lettori nuovi
+const IX_RETRY = new Set(JSON.parse(localStorage.getItem('ixRetry2') || '[]'));
 
 // ------------------------------------------------ cartelle (nomi e struttura cifrati)
 const fById = id => VS.folders.find(f => f.id === id);
@@ -774,7 +778,7 @@ async function runIndexQueue() {
   try {
     for (;;) {
       if (!VX.isOpen()) break;
-      const todo = (VS.docs || []).filter(d => !d.ix && !d.bad && (d.m.size || d.size) < 30 * 1048576);
+      const todo = (VS.docs || []).filter(d => (!d.ix || (d.ix === '-' && !IX_RETRY.has(d.id))) && !d.bad && (d.m.size || d.size) < 30 * 1048576);
       VS.ixq = todo.length; updateIxStatus();
       if (!todo.length) break;
       const d = todo[0];
@@ -785,6 +789,7 @@ async function runIndexQueue() {
         await vaultApi('PATCH', '/api/vault/docs/' + d.id, { ix });
         d.ix = ix; d.text = text;
       } catch (e) { if (e.message === 'bloccato') break; d.ix = '-'; }
+      IX_RETRY.add(d.id); localStorage.setItem('ixRetry2', JSON.stringify([...IX_RETRY].slice(-3000)));
     }
   } finally { VS.ixRunning = false; VS.ixq = 0; updateIxStatus(); }
 }
@@ -1007,10 +1012,11 @@ async function deleteItems(items, keepContent) {
 }
 
 // ------------------------------------------------ visualizzatore
-let viewerUrl = null;
+let viewerUrl = null; const viewerUrls = [];
 function closeViewer() {
   const v = $('#viewer'); if (v) v.remove();
   if (viewerUrl) { URL.revokeObjectURL(viewerUrl); viewerUrl = null; }
+  while (viewerUrls.length) URL.revokeObjectURL(viewerUrls.pop());
   VS.view = null;
 }
 async function openViewer(id, showText) {
@@ -1044,17 +1050,24 @@ async function openViewer(id, showText) {
     if (VS.view?.id !== id) return;
     VS.view.bytes = bytes;
     const body = el.querySelector('.vw-body');
-    const mime = d.m.mime || '';
-    if (mime.startsWith('image/')) {
-      viewerUrl = URL.createObjectURL(new Blob([bytes], { type: mime }));
-      body.innerHTML = `<div class="vw-paper"><img src="${viewerUrl}" alt=""></div>`;
-    } else if (mime === 'application/pdf') {
-      body.innerHTML = '<div class="vw-pdf"></div>';
-      await VX.renderPdf(body.firstChild, bytes).catch(e => { body.innerHTML = `<div class="vw-load">Anteprima non riuscita (${esc(e.message)}).<br>Usa "Apri / Salva".</div>`; });
-    } else if (mime.startsWith('text/')) {
-      body.innerHTML = `<pre class="vw-paper vw-pre">${esc(new TextDecoder().decode(bytes.subarray(0, 300000)))}</pre>`;
-    } else {
-      body.innerHTML = `<div class="vw-load"><span class="vext big">${esc(extOf(d.m))}</span><br>Anteprima non disponibile per questo tipo di file.<br>Tocca <b>Apri / Salva</b> per aprirlo con Word, Pages, File…${d.text ? '<br>Il testo è nella scheda <b>Testo</b>.' : ''}</div>`;
+    const mime = d.m.mime || '', name = d.m.name || '';
+    body.innerHTML = '';
+    // anteprima dentro l'app: PDF, foto, Word (.docx e .doc), PDF firmati .p7m, RTF, OpenDocument, Excel, PowerPoint, Pages, email
+    let r = { kind: '' };
+    try { r = await DV.renderDoc(body, bytes, name, mime, { urls: viewerUrls }); }
+    catch (e) { console.warn('anteprima', e); body.innerHTML = ''; r = { kind: '', err: e.message }; }
+    if (VS.view?.id !== id) return;
+    if (!r.kind) body.innerHTML = `<div class="vw-load"><span class="vext big">${esc(extOf(d.m))}</span><br>${r.err ? `Anteprima non riuscita (${esc(r.err)}).` : 'Anteprima non disponibile per questo tipo di file.'}<br>Tocca <b>Apri / Salva</b> per aprirlo con un'altra app.${d.text ? '<br>Il testo è nella scheda <b>Testo</b>.' : ''}</div>`;
+    // testo non ancora letto: lo ricavo ora (e lo salvo cifrato per la ricerca)
+    if (!d.text) {
+      VS.view.reading = true; fillViewerText(d);
+      const text = r.text?.trim() ? r.text : await VX.extractText(bytes, mime, name, { ocrPages: 6 }).catch(() => '');
+      if (VS.view?.id === id) VS.view.reading = false;
+      if (text?.trim()) {
+        d.text = text;
+        VX.encIndex(text, d.id).then(ix => vaultApi('PATCH', '/api/vault/docs/' + d.id, { ix }).then(() => { d.ix = ix; })).catch(() => {});
+      }
+      if (VS.view?.id === id) fillViewerText(d);
     }
   } catch (e) { if (e.message !== 'bloccato') el.querySelector('.vw-body').innerHTML = `<div class="vw-load">Impossibile decifrare il documento.</div>`; }
 }
@@ -1062,7 +1075,7 @@ function fillViewerText(d) {
   const t = $('#viewer .vw-text'); if (!t) return;
   const toks = VX.normTxt(VS.q).split(/\s+/).filter(Boolean);
   t.innerHTML = d.text ? `<button class="btn ghost sm" data-act="vCopyText" style="float:right">Copia</button><div class="vw-txt">${toks.length ? hl(d.text, toks) : esc(d.text)}</div>`
-    : `<div class="vw-load">${!d.ix && OCRABLE(d.m) ? 'Il testo è in lettura, torna tra poco.' : 'Nessun testo riconosciuto in questo documento.'}</div>`;
+    : `<div class="vw-load">${VS.view?.reading || (!d.ix && OCRABLE(d.m)) ? '<span class="spin"></span> Sto leggendo il testo…' : 'Nessun testo riconosciuto in questo documento.'}</div>`;
 }
 
 // ------------------------------------------------ caricamento

@@ -517,3 +517,32 @@ body.vdrop #panel { outline: 3px dashed var(--pink); outline-offset: -8px; }
 .vw-hd { flex-wrap: nowrap; }
 .vw-t { min-width: 0; }
 .vw-tabs { flex: none; }
+
+/* visualizzatore documenti (Word, .doc, .p7m, RTF, OpenDocument, Excel, PowerPoint, email) */
+.vw-doc { background: #fff; color: #1d1d22; padding: 26px 22px 34px; font: 15px/1.5 Georgia, 'Times New Roman', serif; box-shadow: 0 4px 18px rgba(0,0,0,.45); overflow-wrap: anywhere; }
+.vw-doc p { margin: 0 0 6px; white-space: pre-wrap; }
+.vw-doc p.empty { min-height: 10px; margin: 0; }
+.vw-doc h1, .vw-doc h2, .vw-doc h3, .vw-doc h4, .vw-doc h5, .vw-doc h6 { font-family: Georgia, serif; color: #111; margin: 14px 0 8px; line-height: 1.25; text-transform: none; letter-spacing: 0; }
+.vw-doc h1 { font-size: 22px; } .vw-doc h2 { font-size: 19px; } .vw-doc h3 { font-size: 17px; } .vw-doc h4, .vw-doc h5, .vw-doc h6 { font-size: 15.5px; }
+.vw-doc .tab { white-space: pre; display: inline-block; min-width: 22px; }
+.vw-doc .li { display: flex; gap: 8px; } .vw-doc .bul { flex: none; }
+.vw-doc img { max-width: 100%; height: auto; display: inline-block; vertical-align: middle; }
+.vw-doc hr.pg { border: 0; border-top: 1px dashed #bbb; margin: 18px -22px; }
+.vw-doc .tblw, .tblw { overflow-x: auto; -webkit-overflow-scrolling: touch; margin: 8px 0; }
+.vw-doc table, .vw-sheet table { border-collapse: collapse; min-width: 100%; font-size: 13.5px; }
+.vw-doc td, .vw-sheet td { border: 1px solid #c9c9d2; padding: 4px 6px; vertical-align: top; }
+.vw-doc td p { margin: 0; }
+.vw-sheet { background: #fff; color: #1d1d22; box-shadow: 0 4px 18px rgba(0,0,0,.45); margin: 0 0 14px; }
+.vw-sheet td { white-space: nowrap; font: 13px/1.35 -apple-system, system-ui, sans-serif; }
+.vw-sheet tr:first-child td { font-weight: 700; background: #f1f1f6; }
+.vw-sheet-t { color: #e7e8fa; font-weight: 700; margin: 4px 2px 6px; }
+.vw-slide { background: #fff; color: #1d1d22; border-radius: 6px; padding: 18px; margin-bottom: 12px; box-shadow: 0 4px 18px rgba(0,0,0,.45); font: 15px/1.45 -apple-system, system-ui, sans-serif; }
+.vw-slide-n { font-size: 11px; color: #888; text-transform: uppercase; letter-spacing: .08em; margin-bottom: 6px; }
+.vw-slide p { margin: 0 0 6px; }
+.vw-mail { font-family: -apple-system, system-ui, sans-serif; font-size: 14.5px; }
+.vw-mail p.hdr { margin: 0 0 3px; color: #333; }
+.vw-sig { display: flex; flex-direction: column; gap: 2px; background: #12351f; border: 1px solid #2f8a52; color: #c9f5d8; border-radius: 10px; padding: 10px 12px; margin-bottom: 10px; }
+.vw-sig b { color: #7be3a0; } .vw-sig small { color: #b7e8c8; }
+.vw-load.small { padding: 6px 4px 10px; font-size: 12.5px; }
+.vw-tabs button { width: auto; white-space: nowrap; }
+.vw-doc .dli { display: flex; gap: 8px; } .vw-doc .dli > .bul { flex: none; }

@@ -1,3 +1,4 @@
+import * as DV from './docview.js';
 // Archivio: cifratura sul dispositivo (WebCrypto), Face ID (passkey + PRF), scanner e anteprima.
 // Nulla di quanto è qui lascia il telefono in chiaro: al server vanno solo byte cifrati.
 const enc = new TextEncoder(), dec = new TextDecoder();
@@ -341,10 +342,11 @@ export async function readZip(u8) {
 export const normTxt = s => String(s || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
 const xmlText = x => x.replace(/<\/(w:p|a:p|text:p|row)>/g, '\n').replace(/<[^>]+>/g, ' ').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&amp;/g, '&').replace(/[ \t]+/g, ' ');
 // estrae il testo da PDF (o lo legge con OCR se è una scansione), immagini, Word/Excel/PowerPoint, testo
-export async function extractText(bytes, mime, name, { ocrPages = 8, onProgress } = {}) {
+export async function extractText(bytes, mime, name, { ocrPages = 8, onProgress, depth = 0 } = {}) {
   const ext = (name.split('.').pop() || '').toLowerCase();
   try {
-    if (mime === 'application/pdf' || ext === 'pdf') {
+    const kind = await DV.sniff(bytes, name, mime);
+    if (kind === 'pdf') {
       const pj = await loadPdfjs();
       const doc = await pj.getDocument({ data: bytes.slice(), isEvalSupported: false, cMapUrl: '/vendor/pdfjs/cmaps/', cMapPacked: true, standardFontDataUrl: '/vendor/pdfjs/standard_fonts/' }).promise;
       let txt = '';
@@ -362,14 +364,26 @@ export async function extractText(bytes, mime, name, { ocrPages = 8, onProgress 
       }
       return o;
     }
-    if (mime.startsWith('image/') && ocrPages) { onProgress?.('Lettura del testo…'); const c = await loadSource(new Blob([bytes], { type: mime }), 2000); return (await ocr(c)).text; }
-    if (['docx', 'xlsx', 'pptx', 'odt', 'ods', 'odp'].includes(ext)) {
+    if (kind === 'image') { if (!ocrPages) return ''; onProgress?.('Lettura del testo…'); const c = await loadSource(new Blob([bytes], { type: /^image\//.test(mime) ? mime : 'image/jpeg' }), 2000); return (await ocr(c)).text; }
+    if (['docx', 'xlsx', 'pptx', 'odt', 'ods', 'odp'].includes(kind)) {
       const files = await readZip(bytes);
       const want = files.filter(f => /^(word\/document|word\/header\d*|word\/footer\d*|xl\/sharedStrings|ppt\/slides\/slide\d+|content)\.xml$/.test(f.path));
       let t = ''; for (const f of want) t += xmlText(dec.decode(await f.get())) + '\n';
       return t;
     }
-    if (mime.startsWith('text/') || ['txt', 'csv', 'md', 'json', 'xml', 'html', 'eml'].includes(ext)) return dec.decode(bytes.subarray(0, 400000));
+    // PDF/Word firmati digitalmente (.p7m): si legge il documento contenuto
+    if (kind === 'p7m' && depth < 3) { const { content } = DV.unwrapP7m(bytes); return extractText(content, '', name.replace(/\.p7m$/i, ''), { ocrPages, onProgress, depth: depth + 1 }); }
+    if (kind === 'doc') return DV.docText(bytes);
+    if (kind === 'xls') return DV.xlsSheets(bytes).map(sh => sh.name + '\n' + sh.rows.map(r => r.map(x => x ?? '').join('\t')).join('\n')).join('\n');
+    if (kind === 'rtf') return DV.rtfText(bytes);
+    if (kind === 'eml') { const m = DV.emlParse(bytes); return [m.subject, m.from, m.to, m.text].join('\n'); }
+    if (kind === 'iwork') {
+      const p = await DV.iworkPreview(bytes);
+      if (p.pdf) return extractText(p.pdf, 'application/pdf', 'Preview.pdf', { ocrPages, onProgress, depth: depth + 1 });
+      if (p.jpg && ocrPages) return extractText(p.jpg, 'image/jpeg', 'preview.jpg', { ocrPages, onProgress, depth: depth + 1 });
+      return '';
+    }
+    if (kind === 'text' || ['txt', 'csv', 'md', 'json', 'xml', 'html'].includes(ext)) return dec.decode(bytes.subarray(0, 400000));
   } catch (e) { console.warn('estrazione testo', e); }
   return '';
 }
