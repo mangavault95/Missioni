@@ -36,7 +36,8 @@ app.use((req, res, next) => {
   if (req.path.startsWith('/api/')) res.set('Cache-Control', 'no-store');
   next();
 });
-app.use(express.json({ limit: '1mb' }));
+const jsonSmall = express.json({ limit: '1mb' }), jsonVault = express.json({ limit: '30mb' });
+app.use((req, res, next) => (req.path.startsWith('/api/vault/') ? jsonVault : jsonSmall)(req, res, next));
 
 // ---------------------------------------------------------------- stato
 let db = null;
@@ -833,10 +834,13 @@ app.delete('/api/medtypes/:id', auth, (req, res) => {
 });
 
 // ---------------------------------------------------------------- archivio cifrato
-require('./vault')(app, { db: () => db, auth, persist, push, other, store, limited, fail, succeed, waitMsg, checkPin });
+require('./vault')(app, { db: () => db, auth, persist, push, other, store, limited, fail, succeed, waitMsg, checkPin, broadcast });
 
 // ---------------------------------------------------------------- statici
 const pub = path.join(__dirname, '..', 'public');
+app.use('/vendor/tesseract', express.static(path.join(__dirname, '..', 'node_modules', 'tesseract.js', 'dist'), { maxAge: '30d', index: false }));
+app.use('/vendor/tesseract-core', express.static(path.join(__dirname, '..', 'node_modules', 'tesseract.js-core'), { maxAge: '30d', index: false }));
+app.use('/vendor/tesseract-lang', express.static(path.join(__dirname, '..', 'node_modules', '@tesseract.js-data', 'ita', '4.0.0_best_int'), { maxAge: '30d', index: false }));
 app.use('/vendor/pdfjs', express.static(path.join(__dirname, '..', 'node_modules', 'pdfjs-dist'), { maxAge: '30d', index: false }));
 app.use('/vendor/maplibre', express.static(path.join(__dirname, '..', 'node_modules', 'maplibre-gl', 'dist'), { maxAge: '30d' }));
 app.get('/sw.js', (req, res) => { res.set('Cache-Control', 'no-cache'); res.sendFile(path.join(pub, 'sw.js')); });

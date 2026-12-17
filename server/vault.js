@@ -26,12 +26,17 @@ function authOk(rec, authKey) {
 const kdfOk = k => k && b64(k.salt, 100) && Number.isInteger(k.iter) && k.iter >= 100000 && k.iter <= 5000000;
 
 module.exports = function mountVault(app, ctx) {
-  const { auth, persist, push, other, store, limited, fail, succeed, waitMsg, checkPin } = ctx;
+  const { auth, persist: persistDb, push, other, store, limited, fail, succeed, waitMsg, checkPin, broadcast } = ctx;
+  // ogni modifica all'archivio avvisa l'altro telefono (solo "è cambiato qualcosa", niente contenuti)
+  const persist = by => { persistDb(); if (by) { broadcast({ type: 'vault', by }); } };
+  const ixOk = x => x === undefined || x === '-' || b64(x, 600000);
+  const MAXB = 3000;
   const db = () => ctx.db();
   const now = () => Date.now();
   const V = () => {
     const d = db();
     if (!d.vault) d.vault = { setup: false, docs: [], devices: [], log: [] };
+    if (!d.vault.folders) d.vault.folders = [];
     return d.vault;
   };
   const sessions = new Map(); // hash(vtoken) -> {u, exp, abs}
@@ -80,7 +85,7 @@ module.exports = function mountVault(app, ctx) {
       setup: true, created: now(), by: req.userId,
       kdf: { salt: b.kdf.salt, iter: b.kdf.iter }, wrapped: b.wrapped, auth: authRecord(b.authKey),
       rec: { salt: b.rec.salt, iter: b.rec.iter, wrapped: b.rec.wrapped, auth: authRecord(b.rec.authKey) },
-      docs: [], devices: [], log: [],
+      docs: [], folders: [], devices: [], log: [],
     });
     log(req.userId, 'setup');
     persist();
@@ -117,7 +122,7 @@ module.exports = function mountVault(app, ctx) {
   // ------------------------------------------------ documenti
   app.get('/api/vault/docs', auth, vauth, (req, res) => {
     const v = V();
-    res.json({ docs: v.docs, log: v.log.slice(0, 100), usage: { used: used(), cap: CAP } });
+    res.json({ docs: v.docs, folders: v.folders, log: v.log.slice(0, 100), usage: { used: used(), cap: CAP } });
   });
   app.post('/api/vault/blob/:id', auth, vauth, express.raw({ type: 'application/octet-stream', limit: MAX_FILE }), async (req, res) => {
     const id = req.params.id;
@@ -130,24 +135,24 @@ module.exports = function mountVault(app, ctx) {
   });
   app.post('/api/vault/docs', auth, vauth, (req, res) => {
     const v = V(), b = req.body || {};
-    if (!HEX32.test(b.id || '') || !b64(b.meta, 24000) || !HEX32.test(b.fileId || '')) return res.status(400).json({ error: 'Dati non validi' });
+    if (!HEX32.test(b.id || '') || !b64(b.meta, 24000) || !HEX32.test(b.fileId || '') || !ixOk(b.ix)) return res.status(400).json({ error: 'Dati non validi' });
     const p = pending.get(b.fileId);
     if (!p || p.u !== req.userId) return res.status(400).json({ error: 'File non caricato' });
     if (v.docs.some(d => d.id === b.id)) return res.status(409).json({ error: 'Già presente' });
     pending.delete(b.fileId);
-    const doc = { id: b.id, by: req.userId, ts: now(), updated: now(), meta: b.meta, fileId: b.fileId, size: p.size };
+    const doc = { id: b.id, by: req.userId, ts: now(), updated: now(), meta: b.meta, fileId: b.fileId, size: p.size, ...(b.ix ? { ix: b.ix } : {}) };
     v.docs.unshift(doc);
     log(req.userId, 'add', doc.id);
-    persist();
+    persist(req.userId);
     res.json(doc);
   });
   app.patch('/api/vault/docs/:id', auth, vauth, (req, res) => {
     const d = V().docs.find(x => x.id === req.params.id), b = req.body || {};
     if (!d) return res.status(404).end();
-    if (!b64(b.meta, 24000)) return res.status(400).json({ error: 'Dati non validi' });
-    d.meta = b.meta; d.updated = now();
-    log(req.userId, 'edit', d.id);
-    persist();
+    if ((b.meta !== undefined && !b64(b.meta, 24000)) || !ixOk(b.ix)) return res.status(400).json({ error: 'Dati non validi' });
+    if (b.meta) { d.meta = b.meta; d.updated = now(); log(req.userId, 'edit', d.id); }
+    if (b.ix) d.ix = b.ix;
+    persist(req.userId);
     res.json(d);
   });
   app.delete('/api/vault/docs/:id', auth, vauth, async (req, res) => {
@@ -156,8 +161,38 @@ module.exports = function mountVault(app, ctx) {
     v.docs = v.docs.filter(x => x !== d);
     await store.delBlob(d.fileId).catch(() => {});
     log(req.userId, 'delete', d.id);
-    persist();
+    persist(req.userId);
     res.json({ ok: true });
+  });
+  // cartelle: nome e cartella madre sono cifrati nel "meta" (il server non vede la struttura)
+  // operazioni multiple in un colpo solo: crea/aggiorna cartelle, sposta/rinomina documenti, elimina
+  app.post('/api/vault/batch', auth, vauth, async (req, res) => {
+    const v = V(), b = req.body || {};
+    const F = Array.isArray(b.folders) ? b.folders : [], D = Array.isArray(b.docs) ? b.docs : [];
+    const dD = Array.isArray(b.delDocs) ? b.delDocs : [], dF = Array.isArray(b.delFolders) ? b.delFolders : [];
+    if (F.length + D.length + dD.length + dF.length > MAXB) return res.status(400).json({ error: 'Troppe operazioni insieme' });
+    if (F.some(f => !HEX32.test(f.id || '') || !b64(f.meta, 4000)) || D.some(d => !HEX32.test(d.id || '') || (d.meta !== undefined && !b64(d.meta, 24000)) || !ixOk(d.ix)))
+      return res.status(400).json({ error: 'Dati non validi' });
+    for (const f of F) {
+      const ex = v.folders.find(x => x.id === f.id);
+      if (ex) { ex.meta = f.meta; ex.updated = now(); }
+      else v.folders.push({ id: f.id, meta: f.meta, by: req.userId, ts: now(), updated: now() });
+    }
+    let edited = 0;
+    for (const x of D) {
+      const d = v.docs.find(y => y.id === x.id); if (!d) continue;
+      if (x.meta) { d.meta = x.meta; d.updated = now(); edited++; }
+      if (x.ix) d.ix = x.ix;
+    }
+    const delD = v.docs.filter(d => dD.includes(d.id));
+    for (const d of delD) await store.delBlob(d.fileId).catch(() => {});
+    v.docs = v.docs.filter(d => !dD.includes(d.id));
+    v.folders = v.folders.filter(f => !dF.includes(f.id));
+    if (F.length || dF.length) log(req.userId, 'folders', String(F.length + dF.length));
+    if (edited) log(req.userId, 'move', String(edited));
+    if (delD.length) log(req.userId, 'delete', delD.length === 1 ? delD[0].id : `${delD.length} documenti`);
+    persist(req.userId);
+    res.json({ ok: true, deleted: delD.length });
   });
   app.get('/api/vault/blob/:id', auth, vauth, async (req, res) => {
     const d = V().docs.find(x => x.fileId === req.params.id);
@@ -213,7 +248,7 @@ module.exports = function mountVault(app, ctx) {
     succeed('pin:' + req.userId);
     const v = V();
     for (const d of v.docs) await store.delBlob(d.fileId).catch(() => {});
-    db().vault = { setup: false, docs: [], devices: [], log: [{ ts: now(), u: req.userId, a: 'reset', d: String(v.docs.length) }] };
+    db().vault = { setup: false, docs: [], folders: [], devices: [], log: [{ ts: now(), u: req.userId, a: 'reset', d: String(v.docs.length) }] };
     sessions.clear();
     persist();
     notifyBoth(`${req.user.name} ha eliminato l'archivio documenti (${v.docs.length} documenti).`);

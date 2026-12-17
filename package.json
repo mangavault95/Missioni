@@ -7,11 +7,13 @@
     "start": "node server/index.js"
   },
   "dependencies": {
+    "@tesseract.js-data/ita": "^1.0.0",
     "express": "^4.22.3",
     "ical-expander": "^3.2.0",
     "maplibre-gl": "^5.24.1",
     "pdfjs-dist": "^4.10.38",
     "pg": "^8.23.1",
+    "tesseract.js": "^7.0.0",
     "web-push": "^4.0.0"
   },
   "engines": {

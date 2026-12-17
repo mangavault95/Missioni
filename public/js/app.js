@@ -164,6 +164,7 @@ function connectStream() {
     const msg = JSON.parse(e.data);
     if (msg.type === 'sync' && msg.version !== S.version) refresh().catch(() => {});
     if (msg.type === 'notify') onNotify(msg);
+    if (msg.type === 'vault' && msg.by !== S.me && VX.isOpen()) { clearTimeout(es._vt); es._vt = setTimeout(() => loadDocs().then(() => { if (ui.tab === 'archivio' && !ui.sheet) renderPanel(true); }).catch(() => {}), 800); }
   };
   es.onerror = () => { es.close(); setTimeout(connectStream, 4000); };
 }
@@ -689,7 +690,10 @@ function babyLog() {
 }
 
 // =====================================================================  viste: ARCHIVIO (cifrato end-to-end)
-const VS = { info: null, docs: null, log: [], usage: null, vtoken: null, q: '', cat: '', busy: '', err: '', lastAct: Date.now(), hiddenAt: 0, view: null };
+const VS = {
+  info: null, docs: null, folders: [], log: [], usage: null, vtoken: null, q: '', cur: '', sel: null, busy: '', err: '',
+  lastAct: Date.now(), hiddenAt: 0, view: null, ixq: 0, ixRunning: false, sort: localStorage.getItem('vSort') || 'date',
+};
 const VAULT_IDLE = 5 * 60 * 1000;
 const DOC_CATS = () => [
   ['bollette', 'Bollette', 'soldi'], ['buste', 'Buste paga', 'wallet'], ['preventivi', 'Preventivi', 'attrezzi'],
@@ -700,8 +704,19 @@ const DOC_CATS = () => [
 const catOf = k => DOC_CATS().find(c => c[0] === k) || DOC_CATS().at(-1);
 const fmtSize = n => n < 1024 ? n + ' B' : n < 1048576 ? Math.round(n / 1024) + ' KB' : (n / 1048576).toFixed(1).replace('.', ',') + ' MB';
 const fmtDate = s => { if (!s) return ''; const [y, m, d] = s.split('-'); return `${+d} ${MESI[+m - 1].slice(0, 3).toLowerCase()} ${y}`; };
-const todayStr = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
-const LOG_TXT = { setup: 'ha creato l’archivio', unlock: 'ha aperto l’archivio', fail: 'tentativo con frase errata', add: 'ha aggiunto', edit: 'ha modificato', delete: 'ha eliminato', open: 'ha visualizzato', pass: 'ha cambiato la frase segreta', rec: 'ha rigenerato il codice di recupero', device: 'ha attivato Face ID su', undevice: 'ha disattivato Face ID su un dispositivo', reset: 'ha azzerato l’archivio' };
+const isoDay = t => { const d = new Date(t); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
+const todayStr = () => isoDay(Date.now());
+const LOG_TXT = { setup: 'ha creato l’archivio', unlock: 'ha aperto l’archivio', fail: 'tentativo con frase errata', add: 'ha aggiunto', edit: 'ha modificato', delete: 'ha eliminato', open: 'ha visualizzato', pass: 'ha cambiato la frase segreta', rec: 'ha rigenerato il codice di recupero', device: 'ha attivato Face ID su', undevice: 'ha disattivato Face ID su un dispositivo', reset: 'ha azzerato l’archivio', folders: 'ha riorganizzato le cartelle', move: 'ha spostato o rinominato documenti' };
+const OCRABLE = m => m.mime === 'application/pdf' || (m.mime || '').startsWith('image/');
+
+// ------------------------------------------------ cartelle (nomi e struttura cifrati)
+const fById = id => VS.folders.find(f => f.id === id);
+const subFolders = id => VS.folders.filter(f => (f.parent || '') === (id || '')).sort((a, b) => a.name.localeCompare(b.name, 'it', { numeric: true }));
+const docsIn = id => (VS.docs || []).filter(d => (d.m.folder || '') === (id || '') || (d.m.folder && !fById(d.m.folder) && !id));
+function folderPath(id) { const out = []; let f = fById(id), guard = 0; while (f && guard++ < 50) { out.unshift(f); f = fById(f.parent); } return out; }
+const pathTxt = id => folderPath(id).map(f => f.name).join(' › ');
+function descendants(id) { const out = []; const walk = p => { for (const f of VS.folders) if (f.parent === p) { out.push(f.id); walk(f.id); } }; walk(id); return out; }
+function countIn(id) { const ids = new Set([id, ...descendants(id)]); return { docs: (VS.docs || []).filter(d => ids.has(d.m.folder)).length, folders: ids.size - 1 }; }
 
 async function vaultApi(method, url, body, raw) {
   const r = await fetch(url, {
@@ -712,6 +727,7 @@ async function vaultApi(method, url, body, raw) {
   if (!r.ok) { const j = await r.json().catch(() => ({})); const e = new Error(j.error || 'Errore'); toast('ERRORE', e.message, 'err'); throw e; }
   return url.includes('/blob/') && method === 'GET' ? new Uint8Array(await r.arrayBuffer()) : r.json();
 }
+const vaultBatch = b => vaultApi('POST', '/api/vault/batch', b);
 async function vaultEnter() {
   try { VS.info = await api('GET', '/api/vault/info'); } catch { return; }
   if (VX.isOpen() && !VS.docs) await loadDocs();
@@ -719,17 +735,55 @@ async function vaultEnter() {
 }
 async function loadDocs() {
   const r = await vaultApi('GET', '/api/vault/docs');
+  const old = new Map((VS.docs || []).map(d => [d.id, d]));
   const out = [];
   for (const d of r.docs) {
+    const prev = old.get(d.id);
+    if (prev && prev.meta === d.meta && prev.ix === d.ix) { out.push({ ...prev, ...d, m: prev.m, text: prev.text }); continue; }
     try { out.push({ ...d, m: await VX.decMeta(d.meta, d.id) }); }
     catch { out.push({ ...d, m: { title: '⚠ Documento illeggibile', cat: 'altro' }, bad: true }); }
   }
-  VS.docs = out; VS.log = r.log; VS.usage = r.usage;
+  const folders = [];
+  for (const f of r.folders || []) { try { folders.push({ id: f.id, by: f.by, ts: f.ts, ...(await VX.decFolder(f.meta, f.id)) }); } catch {} }
+  VS.docs = out; VS.folders = folders; VS.log = r.log; VS.usage = r.usage;
+  if (VS.cur && !fById(VS.cur)) VS.cur = '';
+  loadIndexes();
 }
+// testo dei documenti per la ricerca: decifrato in sottofondo, poi indicizza quelli che non l'hanno ancora
+async function loadIndexes() {
+  for (const d of VS.docs || []) {
+    if (!VX.isOpen()) return;
+    if (d.text === undefined && d.ix && d.ix !== '-') { try { d.text = await VX.decIndex(d.ix, d.id); } catch { d.text = ''; } }
+  }
+  runIndexQueue();
+}
+async function runIndexQueue() {
+  if (VS.ixRunning) return;
+  VS.ixRunning = true;
+  try {
+    for (;;) {
+      if (!VX.isOpen()) break;
+      const todo = (VS.docs || []).filter(d => !d.ix && !d.bad && (d.m.size || d.size) < 30 * 1048576);
+      VS.ixq = todo.length; updateIxStatus();
+      if (!todo.length) break;
+      const d = todo[0];
+      try {
+        const bytes = await VX.decBytes(await vaultApi('GET', '/api/vault/blob/' + d.fileId), 'file:' + d.fileId);
+        const text = await VX.extractText(bytes, d.m.mime || '', d.m.name || '', { ocrPages: 6 });
+        const ix = text.trim() ? await VX.encIndex(text, d.id) : '-';
+        await vaultApi('PATCH', '/api/vault/docs/' + d.id, { ix });
+        d.ix = ix; d.text = text;
+      } catch (e) { if (e.message === 'bloccato') break; d.ix = '-'; }
+    }
+  } finally { VS.ixRunning = false; VS.ixq = 0; updateIxStatus(); }
+}
+function updateIxStatus() { const el = $('#vIx'); if (el) el.innerHTML = ixStatusHtml(); }
+const ixStatusHtml = () => VS.ixq ? `<span class="spin"></span> Lettura del testo per la ricerca: ${VS.ixq} ${VS.ixq === 1 ? 'documento' : 'documenti'} in coda` : '';
+
 function lockVault(msg) {
   const was = VX.isOpen();
   if (VS.vtoken) fetch('/api/vault/lock', { method: 'POST', headers: { Authorization: 'Bearer ' + token, 'X-Vault': VS.vtoken } }).catch(() => {});
-  VX.closeMaster(); VS.vtoken = null; VS.docs = null; VS.log = []; closeViewer();
+  VX.closeMaster(); VS.vtoken = null; VS.docs = null; VS.folders = []; VS.log = []; VS.sel = null; VS.q = ''; closeViewer();
   if (ui.sheet?.type?.startsWith('v') && ui.sheet.type !== 'vrec' && ui.sheet.type !== 'vreset') closeSheet();
   if (ui.tab === 'archivio') renderPanel(true);
   if (was && msg) toast('ARCHIVIO BLOCCATO', msg);
@@ -749,8 +803,8 @@ function viewArchive() {
     <div class="list vfeat">
       <div class="li"><span class="ic">${ICONS.lock}</span><div class="t"><b>Frase segreta dell'archivio</b><small>Diversa dal PIN dell'app. La conoscete solo voi due.</small></div></div>
       <div class="li"><span class="ic">${ICONS.face}</span><div class="t"><b>Face ID</b><small>Dopo il primo accesso si apre con il viso (iOS 18+).</small></div></div>
-      <div class="li"><span class="ic">${ICONS.clock}</span><div class="t"><b>Si richiude da solo</b><small>Dopo 5 minuti di inattività o se esci dall'app.</small></div></div>
-      <div class="li"><span class="ic">${ICONS.camera}</span><div class="t"><b>Scanner e file</b><small>Fotografa i fogli o carica PDF, Word, Excel, immagini.</small></div></div>
+      <div class="li"><span class="ic">${ICONS.camera}</span><div class="t"><b>Scanner vero</b><small>Raddrizza il foglio, lo pulisce e legge il testo: poi lo ritrovi cercando una parola.</small></div></div>
+      <div class="li"><span class="ic">${ICONS.folder}</span><div class="t"><b>Cartelle libere</b><small>Crea, rinomina, sposta tutto come vuoi. Carica anche intere cartelle.</small></div></div>
     </div>
     <div style="height:14px"></div><button class="btn primary" data-act="vSetupOpen">${ICONS.shield} Crea l'archivio</button>`;
   if (!VX.isOpen()) {
@@ -760,7 +814,7 @@ function viewArchive() {
     <div class="vlock">
       <div class="vlock-ic">${ICONS.lock}</div>
       <div class="vlock-t">Archivio bloccato</div>
-      <div class="muted" style="text-align:center;margin-bottom:14px">${VS.info && VS.docs === null ? 'Inserisci la frase segreta per aprirlo.' : ''}</div>
+      <div class="muted" style="text-align:center;margin-bottom:14px">Inserisci la frase segreta per aprirlo.</div>
       ${dev ? `<button class="btn primary" data-act="vUnlockDev" ${VS.busy || wait ? 'disabled' : ''}>${ICONS.face} Sblocca con Face ID</button><div class="vor">oppure</div>` : ''}
       <input class="input" id="vPass" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Frase segreta" ${wait ? 'disabled' : ''}>
       ${VS.err ? `<div class="note" style="color:#ff8fa3">${esc(VS.err)}</div>` : ''}
@@ -770,45 +824,97 @@ function viewArchive() {
       <button class="btn ghost sm" style="width:100%;margin-top:14px" data-act="vRecOpen">Ho dimenticato la frase</button>
     </div>`;
   }
-  const docs = VS.docs || [];
-  const counts = {}; for (const d of docs) counts[d.m.cat] = (counts[d.m.cat] || 0) + 1;
-  const soon = docs.filter(d => d.m.due && new Date(d.m.due) - Date.now() < 30 * 86400000);
+  const atRoot = !VS.cur;
   return head + `
     <div class="vtools">
       <label class="btn primary vbig">${ICONS.camera} Scansiona<input type="file" accept="image/*" capture="environment" id="vScanFirst" hidden></label>
-      <label class="btn ghost vbig">${ICONS.upload} Carica file<input type="file" id="vFile" hidden></label>
+      <button class="btn ghost vbig" data-act="vUploadOpen">${ICONS.upload} Carica</button>
+      <button class="btn ghost vbig" data-act="vNewFolder">${ICONS.folderPlus} Cartella</button>
     </div>
-    ${soon.length ? `<div class="card vsoon"><b>${ICONS.bell} Scadenze</b>${soon.sort((a, b) => a.m.due.localeCompare(b.m.due)).slice(0, 4).map(d => `<div class="vsoon-r" data-act="vOpen" data-id="${d.id}"><span>${esc(d.m.title)}</span><span class="${new Date(d.m.due) < Date.now() ? 'neg' : ''}">${fmtDate(d.m.due)}</span></div>`).join('')}</div>` : ''}
-    <div class="search" style="margin-top:12px">${ICONS.search}<input class="input" data-bind="vs.q" data-after="vsearch" value="${esc(VS.q)}" placeholder="Cerca per titolo, note, importo…" autocomplete="off"></div>
-    <div class="vchips">${[['', 'Tutti', 'file', docs.length], ...DOC_CATS().filter(c => counts[c[0]]).map(c => [...c, counts[c[0]]])].map(([k, l, ic, n]) => `<button class="${VS.cat === k ? 'on' : ''}" data-act="vCat" data-cat="${k}">${ICONS[ic]}${esc(l)} <i>${n}</i></button>`).join('')}</div>
-    <div id="vlist">${vaultList()}</div>
-    <button class="fold ${ui.vSecOpen ? 'open' : ''}" data-act="vSecToggle" style="margin-top:22px">
+    <div class="search" style="margin-top:12px">${ICONS.search}<input class="input" data-bind="vs.q" data-after="vsearch" value="${esc(VS.q)}" placeholder="Cerca in tutto l'archivio, anche nel testo…" autocomplete="off"></div>
+    <div id="vIx" class="vix">${ixStatusHtml()}</div>
+    <div id="vlist">${vlistHtml()}</div>
+    ${VS.sel ? vaultSelBar() : ''}
+    ${atRoot && !VS.q ? `<button class="fold ${ui.vSecOpen ? 'open' : ''}" data-act="vSecToggle" style="margin-top:22px">
       <span class="fold-ic">${ICONS.shield}</span>
       <span class="fold-t"><b>Sicurezza archivio</b><small>Face ID, frase, codice di recupero, accessi${VS.usage ? ` · ${fmtSize(VS.usage.used)} usati` : ''}</small></span>
       <span class="fold-ch"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg></span>
     </button>
-    ${ui.vSecOpen ? `<div class="fold-body">${vaultSecurity()}</div>` : ''}
-    <div style="height:10px"></div><button class="btn ghost" data-act="vLock">${ICONS.lock} Blocca ora</button>`;
+    ${ui.vSecOpen ? `<div class="fold-body">${vaultSecurity()}</div>` : ''}` : ''}
+    <div style="height:10px"></div><button class="btn ghost" data-act="vLock">${ICONS.lock} Blocca ora</button>
+    ${VS.sel ? '<div style="height:70px"></div>' : ''}`;
+}
+function vlistHtml() {
+  if (VS.q.trim()) return vaultSearch();
+  const docs = VS.docs || [], atRoot = !VS.cur, cur = fById(VS.cur);
+  const soon = atRoot ? docs.filter(d => d.m.due && new Date(d.m.due) - Date.now() < 30 * 86400000) : [];
+  const crumbs = `<div class="vcrumbs"><button data-act="vGo" data-id="" class="${atRoot ? 'on' : ''}">${ICONS.shield} Archivio</button>${folderPath(VS.cur).map(f => `<span>›</span><button data-act="vGo" data-id="${f.id}" class="${f.id === VS.cur ? 'on' : ''}">${esc(f.name)}</button>`).join('')}</div>`;
+  return `
+      ${soon.length ? `<div class="card vsoon"><b>${ICONS.bell} Scadenze</b>${soon.sort((a, b) => a.m.due.localeCompare(b.m.due)).slice(0, 4).map(d => `<div class="vsoon-r" data-act="vOpen" data-id="${d.id}"><span>${esc(d.m.title)}</span><span class="${new Date(d.m.due) < Date.now() ? 'neg' : ''}">${fmtDate(d.m.due)}</span></div>`).join('')}</div>` : ''}
+      ${crumbs}
+      ${cur ? `<div class="vfhead"><button class="vback" data-act="vGo" data-id="${cur.parent || ''}">${ICONS.back}</button><b>${esc(cur.name)}</b><button class="vdots" data-act="vMenu" data-kind="folder" data-id="${cur.id}">${ICONS.dots}</button></div>` : ''}
+      <div class="vbar2">
+        <div class="vsort">${[['date', 'Data'], ['name', 'Nome'], ['type', 'Tipo']].map(([k, l]) => `<button class="${VS.sort === k ? 'on' : ''}" data-act="vSort" data-s="${k}">${l}</button>`).join('')}</div>
+        <button class="btn sm ${VS.sel ? 'primary' : 'ghost'}" data-act="vSelToggle">${VS.sel ? 'Fine' : 'Seleziona'}</button>
+      </div>
+      ${vaultList()}`;
+}
+function sortDocs(list) {
+  const by = VS.sort;
+  return list.sort((a, b) => by === 'name' ? (a.m.title || '').localeCompare(b.m.title || '', 'it', { numeric: true })
+    : by === 'type' ? extOf(a.m).localeCompare(extOf(b.m)) || (a.m.title || '').localeCompare(b.m.title || '', 'it')
+    : String(b.m.date || '').localeCompare(String(a.m.date || '')) || b.ts - a.ts);
+}
+function folderRow(f, opts = {}) {
+  const c = countIn(f.id), on = VS.sel?.has('f:' + f.id);
+  return `<div class="li vrow vfold ${on ? 'sel' : ''}" data-act="${VS.sel ? 'vSelItem' : 'vGo'}" data-id="${f.id}" data-kind="folder">
+    ${VS.sel ? `<span class="vchk">${on ? ICONS.check : ''}</span>` : ''}<span class="ic">${ICONS.folder}</span>
+    <div class="t"><b>${esc(f.name)}</b><small>${opts.path ? esc(pathTxt(f.parent) || 'Archivio') + ' · ' : ''}${c.docs} ${c.docs === 1 ? 'documento' : 'documenti'}${c.folders ? ` · ${c.folders} ${c.folders === 1 ? 'cartella' : 'cartelle'}` : ''}</small></div>
+    ${VS.sel ? '' : `<button class="vdots" data-act="vMenu" data-kind="folder" data-id="${f.id}">${ICONS.dots}</button>`}</div>`;
+}
+function docRow(d, opts = {}) {
+  const c = catOf(d.m.cat), late = d.m.due && new Date(d.m.due) < Date.now(), on = VS.sel?.has('d:' + d.id);
+  return `<div class="li vrow vdoc ${on ? 'sel' : ''}" data-act="${VS.sel ? 'vSelItem' : 'vOpen'}" data-id="${d.id}" data-kind="doc">
+    ${VS.sel ? `<span class="vchk">${on ? ICONS.check : ''}</span>` : ''}<span class="ic">${ICONS[c[2]]}</span>
+    <div class="t"><b>${opts.hl ? hl(d.m.title || 'Senza titolo', opts.hl) : esc(d.m.title || 'Senza titolo')}</b>
+      <small>${[opts.path ? (esc(pathTxt(d.m.folder)) || 'Archivio') : '', fmtDate(d.m.date), d.m.amount ? '€ ' + esc(d.m.amount) : '', fmtSize(d.m.size || d.size)].filter(Boolean).join(' · ')}</small>
+      ${d.m.due ? `<small class="${late ? 'neg' : ''}">Scadenza ${fmtDate(d.m.due)}</small>` : ''}
+      ${opts.snip ? `<small class="vsnip">${opts.snip}</small>` : ''}</div>
+    <span class="vext">${esc(extOf(d.m))}</span>
+    ${VS.sel ? '' : `<button class="vdots" data-act="vMenu" data-kind="doc" data-id="${d.id}">${ICONS.dots}</button>`}</div>`;
 }
 function vaultList() {
-  const q = VS.q.trim().toLowerCase();
-  const list = (VS.docs || []).filter(d => (!VS.cat || d.m.cat === VS.cat) &&
-    (!q || [d.m.title, d.m.notes, d.m.amount, d.m.name, catOf(d.m.cat)[1]].some(x => String(x || '').toLowerCase().includes(q))))
-    .sort((a, b) => String(b.m.date || '').localeCompare(String(a.m.date || '')) || b.ts - a.ts);
-  if (!list.length) return `<div class="empty"><div class="big">${(VS.docs || []).length ? 'Nessun risultato' : 'Archivio vuoto'}</div>${(VS.docs || []).length ? 'Prova un’altra ricerca.' : 'Scansiona il primo documento o carica un file.'}</div>`;
-  let out = '', last = '';
-  for (const d of list) {
-    const y = (d.m.date || '').slice(0, 4) || 'Senza data';
-    if (y !== last) { out += `<div class="dayhead">${y}</div>`; last = y; }
-    const c = catOf(d.m.cat), late = d.m.due && new Date(d.m.due) < Date.now();
-    out += `<div class="li vdoc" data-act="vOpen" data-id="${d.id}"><span class="ic">${ICONS[c[2]]}</span>
-      <div class="t"><b>${esc(d.m.title || 'Senza titolo')}</b><small>${[fmtDate(d.m.date), esc(c[1]), d.m.amount ? '€ ' + esc(d.m.amount) : '', fmtSize(d.m.size || d.size)].filter(Boolean).join(' · ')}</small>
-      ${d.m.due ? `<small class="${late ? 'neg' : ''}">Scadenza ${fmtDate(d.m.due)}</small>` : ''}</div>
-      <span class="vext">${esc(extOf(d.m))}</span></div>`;
+  const fs = subFolders(VS.cur), ds = sortDocs(docsIn(VS.cur));
+  if (!fs.length && !ds.length) {
+    if (!VS.cur && !VS.folders.length) return `<div class="empty"><div class="big">Archivio vuoto</div>Scansiona il primo documento, carica file o cartelle, oppure parti da qualche cartella pronta.</div>
+      <button class="btn ghost" data-act="vSuggested">${ICONS.folderPlus} Crea cartelle consigliate</button>`;
+    return `<div class="empty"><div class="big">Cartella vuota</div>Scansiona o carica qui, oppure sposta dentro dei documenti.</div>`;
   }
-  return `<div class="list">${out}</div>`;
+  return `<div class="list">${fs.map(f => folderRow(f)).join('')}${ds.map(d => docRow(d)).join('')}</div>`;
 }
-const extOf = m => (m.name?.split('.').pop() || (m.mime || '').split('/').pop() || '').slice(0, 4).toUpperCase();
+const hl = (s, toks) => { let h = esc(s); for (const t of toks) if (t) h = h.replace(new RegExp(`(${t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')})`, 'ig'), '<mark>$1</mark>'); return h; };
+function snippet(text, toks) {
+  if (!text) return '';
+  const n = VX.normTxt(text);
+  let at = -1; for (const t of toks) { at = n.indexOf(t); if (at >= 0) break; }
+  if (at < 0) return '';
+  const a = Math.max(0, at - 50), b = Math.min(text.length, at + 90);
+  return (a ? '…' : '') + hl(text.slice(a, b).replace(/\s+/g, ' '), toks) + (b < text.length ? '…' : '');
+}
+function vaultSearch() {
+  const toks = VX.normTxt(VS.q).split(/\s+/).filter(Boolean);
+  const hay = d => VX.normTxt([d.m.title, d.m.notes, d.m.amount, d.m.name, catOf(d.m.cat)[1], pathTxt(d.m.folder), d.text].join(' '));
+  const ds = (VS.docs || []).filter(d => { const h = hay(d); return toks.every(t => h.includes(t)); });
+  const fs = VS.folders.filter(f => toks.every(t => VX.normTxt(f.name).includes(t)));
+  if (!ds.length && !fs.length) return `<div class="empty"><div class="big">Nessun risultato</div>Cerco in titoli, note, nomi delle cartelle e nel testo letto dai documenti.</div>`;
+  return `<div class="dayhead">${ds.length + fs.length} risultati</div><div class="list">${fs.map(f => folderRow(f, { path: true })).join('')}${sortDocs(ds).map(d => docRow(d, { path: true, hl: toks, snip: snippet(d.text, toks) })).join('')}</div>`;
+}
+function vaultSelBar() {
+  const n = VS.sel.size;
+  return `<div class="vselbar"><span><b>${n}</b> ${n === 1 ? 'selezionato' : 'selezionati'}</span>
+    <button data-act="vSelAll">Tutti</button><button data-act="vSelMove" ${n ? '' : 'disabled'}>${ICONS.folder} Sposta</button><button data-act="vSelDel" class="neg" ${n ? '' : 'disabled'}>${ICONS.trash}</button></div>`;
+}
+const extOf = m => (m.name?.includes('.') ? m.name.split('.').pop() : (m.mime || '').split('/').pop() || '').slice(0, 4).toUpperCase();
 function vaultSecurity() {
   const devs = VS.info?.devices || [], here = devs.find(d => d.id === localStorage.getItem('vaultDev'));
   return `
@@ -816,44 +922,91 @@ function vaultSecurity() {
       ${here ? `<button class="btn sm ghost" data-act="vDevOff" data-id="${here.id}">Disattiva</button>` : VX.passkeySupported() ? `<button class="btn sm primary" data-act="vDevOn">Attiva</button>` : ''}</div>
     ${devs.filter(d => d !== here).map(d => `<div class="switch"><div class="t">${esc(d.name)}<small>Face ID attivato il ${fmtDay(d.created)}</small></div><button class="btn sm ghost" data-act="vDevOff" data-id="${d.id}">Rimuovi</button></div>`).join('')}
     <div class="btns"><button class="btn ghost sm" data-act="vPassOpen">Cambia frase</button><button class="btn ghost sm" data-act="vNewRec">Nuovo codice di recupero</button></div>
-    ${VS.usage ? `<div class="label">Spazio</div><div class="vbar"><i style="width:${Math.min(100, VS.usage.used / VS.usage.cap * 100).toFixed(1)}%"></i></div><div class="note" style="margin-top:4px">${fmtSize(VS.usage.used)} di ${fmtSize(VS.usage.cap)} · ${(VS.docs || []).length} documenti</div>` : ''}
+    ${VS.usage ? `<div class="label">Spazio</div><div class="vbar"><i style="width:${Math.min(100, VS.usage.used / VS.usage.cap * 100).toFixed(1)}%"></i></div><div class="note" style="margin-top:4px">${fmtSize(VS.usage.used)} di ${fmtSize(VS.usage.cap)} · ${(VS.docs || []).length} documenti · ${VS.folders.length} cartelle</div>` : ''}
     <div class="label">Ultimi accessi e modifiche</div>
     <div class="list vlog">${VS.log.slice(0, 25).map(l => {
       const doc = VS.docs?.find(d => d.id === l.d);
-      return `<div class="li"><span class="ic ${l.a === 'fail' ? 'bad' : ''}">${ICONS[l.a === 'fail' ? 'close' : l.a === 'open' ? 'file' : 'clock']}</span><div class="t"><b>${esc(user(l.u).name)} ${LOG_TXT[l.a] || l.a}${doc ? ' · ' + esc(doc.m.title) : l.a === 'device' ? ' ' + esc(l.d) : ''}</b><small>${fmtWhen(l.ts)}${l.a === 'unlock' ? (l.d === 'dev' ? ' · Face ID' : l.d === 'rec' ? ' · codice di recupero' : ' · frase') : ''}</small></div></div>`;
+      return `<div class="li"><span class="ic ${l.a === 'fail' ? 'bad' : ''}">${ICONS[l.a === 'fail' ? 'close' : l.a === 'open' ? 'file' : 'clock']}</span><div class="t"><b>${esc(user(l.u).name)} ${LOG_TXT[l.a] || l.a}${doc ? ' · ' + esc(doc.m.title) : l.a === 'device' ? ' ' + esc(l.d) : l.a === 'delete' && l.d && !doc && / /.test(l.d) ? ' ' + esc(l.d) : ''}</b><small>${fmtWhen(l.ts)}${l.a === 'unlock' ? (l.d === 'dev' ? ' · Face ID' : l.d === 'rec' ? ' · codice di recupero' : ' · frase') : ''}</small></div></div>`;
     }).join('') || '<div class="muted">Nessun evento.</div>'}</div>
-    <div class="note">I documenti sono cifrati con AES-256 sul telefono. La chiave si ricava dalla frase segreta e non esce mai dal dispositivo: senza frase o codice di recupero nessuno può leggerli, nemmeno noi.</div>
+    <div class="note">I documenti, i nomi delle cartelle e il testo letto sono cifrati con AES-256 sul telefono. La chiave si ricava dalla frase segreta e non esce mai dal dispositivo: senza frase o codice di recupero nessuno può leggerli.</div>
     <button class="btn danger sm" style="width:100%;margin-top:12px" data-act="vResetOpen">Elimina l'intero archivio</button>`;
 }
 
-// --------------------------------------------- visualizzatore
+// ------------------------------------------------ operazioni su cartelle e documenti
+async function createFolder(name, parent) {
+  const id = VX.randHex(16), f = { name: name.trim().slice(0, 80), parent: parent || '' };
+  await vaultBatch({ folders: [{ id, meta: await VX.encFolder(f, id) }] });
+  VS.folders.push({ id, by: S.me, ts: Date.now(), ...f });
+  return id;
+}
+async function saveFolder(f) { await vaultBatch({ folders: [{ id: f.id, meta: await VX.encFolder({ name: f.name, parent: f.parent || '' }, f.id) }] }); }
+async function moveItems(items, target) {
+  const folders = [], docs = [];
+  for (const it of items) {
+    if (it.kind === 'folder') {
+      const f = fById(it.id); if (!f || f.id === target || descendants(f.id).includes(target)) continue;
+      f.parent = target || ''; folders.push({ id: f.id, meta: await VX.encFolder({ name: f.name, parent: f.parent }, f.id) });
+    } else {
+      const d = VS.docs.find(x => x.id === it.id); if (!d) continue;
+      d.m = { ...d.m, folder: target || '' }; docs.push({ id: d.id, meta: await VX.encMeta(d.m, d.id) });
+    }
+  }
+  for (let i = 0; i < Math.max(folders.length, docs.length); i += 500) await vaultBatch({ folders: folders.slice(i, i + 500), docs: docs.slice(i, i + 500) });
+  return folders.length + docs.length;
+}
+async function deleteItems(items, keepContent) {
+  const delDocs = new Set(), delFolders = new Set(), moveUp = [];
+  for (const it of items) {
+    if (it.kind === 'doc') delDocs.add(it.id);
+    else {
+      const f = fById(it.id); if (!f) continue;
+      delFolders.add(f.id);
+      if (keepContent) { for (const sf of VS.folders) if (sf.parent === f.id) moveUp.push({ kind: 'folder', id: sf.id, to: f.parent || '' }); for (const d of VS.docs) if (d.m.folder === f.id) moveUp.push({ kind: 'doc', id: d.id, to: f.parent || '' }); }
+      else { for (const id of descendants(f.id)) delFolders.add(id); for (const d of VS.docs) if (delFolders.has(d.m.folder)) delDocs.add(d.id); }
+    }
+  }
+  const groups = {}; for (const m of moveUp) (groups[m.to] = groups[m.to] || []).push(m);
+  for (const [to, list] of Object.entries(groups)) await moveItems(list, to);
+  await vaultBatch({ delDocs: [...delDocs], delFolders: [...delFolders] });
+  const freed = VS.docs.filter(d => delDocs.has(d.id)).reduce((a, d) => a + (d.size || 0), 0);
+  VS.docs = VS.docs.filter(d => !delDocs.has(d.id)); VS.folders = VS.folders.filter(f => !delFolders.has(f.id));
+  if (VS.usage) VS.usage.used -= freed;
+  if (VS.cur && !fById(VS.cur)) VS.cur = '';
+  return { docs: delDocs.size, folders: delFolders.size };
+}
+
+// ------------------------------------------------ visualizzatore
 let viewerUrl = null;
 function closeViewer() {
   const v = $('#viewer'); if (v) v.remove();
   if (viewerUrl) { URL.revokeObjectURL(viewerUrl); viewerUrl = null; }
   VS.view = null;
 }
-async function openViewer(id) {
+async function openViewer(id, showText) {
   const d = VS.docs.find(x => x.id === id); if (!d) return;
   closeViewer();
-  const c = catOf(d.m.cat);
   const el = document.createElement('div'); el.id = 'viewer';
-  el.innerHTML = `<div class="vw-hd"><button data-act="vClose">${ICONS.back}</button><div class="vw-t"><b>${esc(d.m.title)}</b><small>${esc(c[1])}${d.m.date ? ' · ' + fmtDate(d.m.date) : ''}</small></div></div>
+  el.innerHTML = `<div class="vw-hd"><button data-act="vClose">${ICONS.back}</button><div class="vw-t"><b>${esc(d.m.title)}</b><small>${esc(pathTxt(d.m.folder) || 'Archivio')}${d.m.date ? ' · ' + fmtDate(d.m.date) : ''}</small></div>
+      <div class="vw-tabs"><button class="on" data-act="vViewTab" data-t="doc">Documento</button><button data-act="vViewTab" data-t="txt">Testo</button></div></div>
     <div class="vw-body"><div class="vw-load">${ICONS.lock}<br>Decifratura…</div></div>
+    <div class="vw-text" hidden></div>
     <div class="vw-info">
       ${d.m.amount ? `<div><span>Importo</span><b>€ ${esc(d.m.amount)}</b></div>` : ''}
       ${d.m.due ? `<div><span>Scadenza</span><b class="${new Date(d.m.due) < Date.now() ? 'neg' : ''}">${fmtDate(d.m.due)}</b></div>` : ''}
+      <div><span>Tipo</span><b>${esc(catOf(d.m.cat)[1])}</b></div>
       <div><span>File</span><b>${esc(d.m.name || '')} · ${fmtSize(d.m.size || d.size)}</b></div>
       <div><span>Aggiunto</span><b>${esc(user(d.by).name)} · ${fmtDay(d.ts)}</b></div>
       ${d.m.notes ? `<p>${esc(d.m.notes)}</p>` : ''}
     </div>
     <div class="vw-ft">
       <button class="btn primary" data-act="vShare" data-id="${d.id}">${ICONS.share} Apri / Salva</button>
-      <button class="btn ghost" data-act="vEdit" data-id="${d.id}">${ICONS.edit}</button>
-      <button class="btn danger" data-act="vDel" data-id="${d.id}">${ICONS.trash}</button>
+      <button class="btn ghost" data-act="vMoveOne" data-kind="doc" data-id="${d.id}">${ICONS.folder}</button>
+      <button class="btn ghost" data-act="vMenu" data-kind="doc" data-id="${d.id}" data-inviewer="1">${ICONS.dots}</button>
     </div>`;
   document.body.appendChild(el);
   VS.view = { id };
+  fillViewerText(d);
+  if (showText) A.vViewTab({ t: 'txt' });
   try {
     const bytes = await VX.decBytes(await vaultApi('GET', '/api/vault/blob/' + d.fileId), 'file:' + d.fileId);
     if (VS.view?.id !== id) return;
@@ -862,58 +1015,179 @@ async function openViewer(id) {
     const mime = d.m.mime || '';
     if (mime.startsWith('image/')) {
       viewerUrl = URL.createObjectURL(new Blob([bytes], { type: mime }));
-      body.innerHTML = `<img src="${viewerUrl}" alt="">`;
+      body.innerHTML = `<div class="vw-paper"><img src="${viewerUrl}" alt=""></div>`;
     } else if (mime === 'application/pdf') {
       body.innerHTML = '<div class="vw-pdf"></div>';
       await VX.renderPdf(body.firstChild, bytes).catch(e => { body.innerHTML = `<div class="vw-load">Anteprima non riuscita (${esc(e.message)}).<br>Usa "Apri / Salva".</div>`; });
+    } else if (mime.startsWith('text/')) {
+      body.innerHTML = `<pre class="vw-paper vw-pre">${esc(new TextDecoder().decode(bytes.subarray(0, 300000)))}</pre>`;
     } else {
-      body.innerHTML = `<div class="vw-load"><span class="vext big">${esc(extOf(d.m))}</span><br>Anteprima non disponibile per questo tipo di file.<br>Tocca <b>Apri / Salva</b> per aprirlo con Word, Pages, File…</div>`;
+      body.innerHTML = `<div class="vw-load"><span class="vext big">${esc(extOf(d.m))}</span><br>Anteprima non disponibile per questo tipo di file.<br>Tocca <b>Apri / Salva</b> per aprirlo con Word, Pages, File…${d.text ? '<br>Il testo è nella scheda <b>Testo</b>.' : ''}</div>`;
     }
   } catch (e) { if (e.message !== 'bloccato') el.querySelector('.vw-body').innerHTML = `<div class="vw-load">Impossibile decifrare il documento.</div>`; }
 }
+function fillViewerText(d) {
+  const t = $('#viewer .vw-text'); if (!t) return;
+  const toks = VX.normTxt(VS.q).split(/\s+/).filter(Boolean);
+  t.innerHTML = d.text ? `<button class="btn ghost sm" data-act="vCopyText" style="float:right">Copia</button><div class="vw-txt">${toks.length ? hl(d.text, toks) : esc(d.text)}</div>`
+    : `<div class="vw-load">${!d.ix && OCRABLE(d.m) ? 'Il testo è in lettura, torna tra poco.' : 'Nessun testo riconosciuto in questo documento.'}</div>`;
+}
 
-// --------------------------------------------- caricamento
-async function saveDocument(data) {
+// ------------------------------------------------ caricamento
+const MIME = { pdf: 'application/pdf', doc: 'application/msword', docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', xls: 'application/vnd.ms-excel', xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', ppt: 'application/vnd.ms-powerpoint', pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation', odt: 'application/vnd.oasis.opendocument.text', jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', heic: 'image/heic', gif: 'image/gif', webp: 'image/webp', txt: 'text/plain', csv: 'text/csv', zip: 'application/zip', p7m: 'application/pkcs7-mime', eml: 'message/rfc822' };
+const mimeOf = (name, type) => type || MIME[(name.split('.').pop() || '').toLowerCase()] || 'application/octet-stream';
+// salva un documento: cifra il file, lo invia, poi i dati (anch'essi cifrati) e l'eventuale testo
+async function storeDoc({ bytes, name, mime, meta, text, onStep }) {
   const fileId = VX.randHex(16), id = VX.randHex(16);
-  data.busy = 'Cifratura…'; renderSheet();
-  const ct = await VX.encBytes(data.bytes, 'file:' + fileId);
-  data.busy = `Invio ${fmtSize(ct.length)}…`; renderSheet();
+  onStep?.('Cifratura…');
+  const ct = await VX.encBytes(bytes, 'file:' + fileId);
+  onStep?.(`Invio ${fmtSize(ct.length)}…`);
   await vaultApi('POST', '/api/vault/blob/' + fileId, ct, true);
   if (VS.usage) VS.usage.used += ct.length;
-  const m = { title: data.title.trim() || data.name, cat: data.cat, date: data.date, amount: data.amount, due: data.due, notes: data.notes, name: data.name, mime: data.mime, size: data.bytes.length };
-  const doc = await vaultApi('POST', '/api/vault/docs', { id, fileId, meta: await VX.encMeta(m, id) });
-  VS.docs.unshift({ ...doc, m });
-  data.bytes = null;
+  const m = { title: name, cat: 'altro', date: todayStr(), amount: '', due: '', notes: '', folder: VS.cur || '', ...meta, name, mime, size: bytes.length };
+  if (text === undefined) text = await VX.extractText(bytes, mime, name, { ocrPages: 0 });
+  const ix = text && text.trim() ? await VX.encIndex(text, id) : OCRABLE(m) ? undefined : '-';
+  const doc = await vaultApi('POST', '/api/vault/docs', { id, fileId, meta: await VX.encMeta(m, id), ...(ix ? { ix } : {}) });
+  VS.docs.unshift({ ...doc, m, text: text || undefined });
+  return doc;
 }
-async function pickedFile(file) {
-  if (!file) return;
-  if (file.size > 38 * 1048576) return toast('FILE TROPPO GRANDE', 'Massimo 38 MB per documento', 'err');
-  const bytes = new Uint8Array(await file.arrayBuffer());
-  const mime = file.type || ({ pdf: 'application/pdf', doc: 'application/msword', docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', xls: 'application/vnd.ms-excel', xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }[file.name.split('.').pop().toLowerCase()] || 'application/octet-stream');
-  openSheet('vdoc', { bytes, name: file.name, mime, title: file.name.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' '), cat: VS.cat || guessCat(file.name), date: todayStr(), amount: '', due: '', notes: '' });
+async function pickedFiles(files) {
+  files = [...files].filter(Boolean);
+  if (!files.length) return;
+  if (files.length === 1 && !/\.zip$/i.test(files[0].name) && !files[0].webkitRelativePath) {
+    const file = files[0];
+    if (file.size > 38 * 1048576) return toast('FILE TROPPO GRANDE', 'Massimo 38 MB per documento', 'err');
+    const bytes = new Uint8Array(await file.arrayBuffer()), mime = mimeOf(file.name, file.type);
+    const folder = fById(VS.cur);
+    return openSheet('vdoc', { bytes, name: file.name, mime, title: file.name.replace(/\.[^.]+$/, '').replace(/[_]+/g, ' '), cat: catForFolder(folder) || guessCat(file.name), date: isoDay(file.lastModified || Date.now()), amount: '', due: '', notes: '', folder: VS.cur || '' });
+  }
+  // più file, cartelle o ZIP: ricrea la struttura dentro la cartella attuale
+  const items = [];
+  for (const f of files) {
+    if (/\.zip$/i.test(f.name)) {
+      const entries = await VX.readZip(new Uint8Array(await f.arrayBuffer()));
+      const tops = new Set(entries.map(e => e.path.split('/')[0])), single = tops.size === 1 && entries.every(e => e.path.includes('/'));
+      for (const e of entries) items.push({ path: single ? e.path : f.name.replace(/\.zip$/i, '') + '/' + e.path, get: e.get, size: 0 });
+    } else items.push({ path: f.webkitRelativePath || f._path || f.name, get: async () => new Uint8Array(await f.arrayBuffer()), size: f.size, mtime: f.lastModified, type: f.type });
+  }
+  await bulkUpload(items);
 }
-function guessCat(name) {
-  const n = name.toLowerCase();
-  return /bollett|enel|luce|gas|acqua|tim|vodafone|iliad|fastweb|wind|tari/.test(n) ? 'bollette' : /busta|cedolin|paga|stipend/.test(n) ? 'buste'
-    : /preventiv/.test(n) ? 'preventivi' : /assicura|polizza|rca/.test(n) ? 'assicurazioni' : /730|f24|irpef|imu|cud|\bcu\b|banca|estratto/.test(n) ? 'fisco' : 'altro';
+async function bulkUpload(items) {
+  const base = VS.cur || '';
+  const prog = { total: items.length, done: 0, skipped: 0, label: 'Preparo le cartelle…', stop: false };
+  openSheet('vprog', prog);
+  // cartelle: riusa quelle con lo stesso nome allo stesso livello
+  const need = new Map(), newFolders = [];
+  const folderFor = async dirs => {
+    let parent = base;
+    for (let i = 0; i < dirs.length; i++) {
+      const key = parent + '/' + dirs[i];
+      if (need.has(key)) { parent = need.get(key); continue; }
+      const ex = VS.folders.find(f => (f.parent || '') === parent && f.name === dirs[i]);
+      let id = ex?.id;
+      if (!id) { id = VX.randHex(16); const f = { name: dirs[i].slice(0, 80), parent }; VS.folders.push({ id, by: S.me, ts: Date.now(), ...f }); newFolders.push({ id, meta: await VX.encFolder(f, id) }); }
+      need.set(key, id); parent = id;
+    }
+    return parent;
+  };
+  for (const it of items) it.folder = await folderFor(it.path.split('/').slice(0, -1).filter(Boolean));
+  if (newFolders.length) await vaultBatch({ folders: newFolders });
+  for (const it of items) {
+    if (prog.stop || !VX.isOpen()) break;
+    const name = it.path.split('/').pop();
+    prog.label = name; renderSheetIf('vprog');
+    try {
+      const bytes = await it.get();
+      if (bytes.length > 38 * 1048576 || !bytes.length) { prog.skipped++; prog.done++; continue; }
+      const parentName = fById(it.folder)?.name || '';
+      await storeDoc({ bytes, name, mime: mimeOf(name, it.type), meta: { title: name.replace(/\.[^.]+$/, ''), folder: it.folder, cat: catForFolder(fById(it.folder)) || guessCat(name + ' ' + parentName), date: isoDay(it.mtime || Date.now()) } });
+    } catch (e) { if (e.message === 'bloccato') break; prog.skipped++; }
+    prog.done++; renderSheetIf('vprog');
+  }
+  prog.finished = true; renderSheetIf('vprog');
+  if (ui.tab === 'archivio') renderPanel(true);
+  runIndexQueue();
 }
-// scanner: più pagine -> un PDF
+function renderSheetIf(type) { if (ui.sheet?.type === type) renderSheet(); }
+function catForFolder(f) {
+  for (const x of folderPath(f?.id)) { const c = DOC_CATS().find(c => VX.normTxt(c[1]) === VX.normTxt(x.name)); if (c) return c[0]; }
+  return f ? guessCat(f.name) : '';
+}
+function guessCat(t) {
+  const n = VX.normTxt(t);
+  return /bollett|fattura.{0,30}(energia|gas|luce|acqua)|\benel\b|\beni plenitude|\ba2a\b|\bhera\b|\biren\b|\btim\b|vodafone|iliad|fastweb|\bwind|tari\b|servizio idrico/.test(n) ? 'bollette'
+    : /busta paga|cedolin|retribuzion|netto (in busta|a pagare|del mese)|stipend/.test(n) ? 'buste'
+    : /preventiv/.test(n) ? 'preventivi'
+    : /polizza|assicura|\brca\b|sinistro/.test(n) ? 'assicurazioni'
+    : /ricetta|referto|\basl\b|\bausl\b|ospedal|sanitari|farmac|esame/.test(n) ? 'salute'
+    : /\b730\b|\bf24\b|agenzia delle entrate|\bimu\b|irpef|certificazione unica|estratto conto|\biban\b|\bbanca\b/.test(n) ? 'fisco'
+    : /libretto|carta di circolazione|bollo auto|targa|revisione|tagliando|patente/.test(n) ? 'auto'
+    : /condominio|mutuo|affitto|locazione|rogito|catast|planimetri/.test(n) ? 'casa'
+    : /carta d.identita|passaporto|codice fiscale|tessera sanitaria|certificato di nascita/.test(n) ? 'identita' : 'altro';
+}
+// dal testo letto: tipo, data, importo e titolo suggeriti
+function guessFromText(t) {
+  const cat = guessCat(t);
+  let date = '';
+  const dm = t.match(/\b(\d{1,2})[\/.\-](\d{1,2})[\/.\-](20\d{2})\b/);
+  if (dm) { const [, d, m, y] = dm.map(Number); if (m >= 1 && m <= 12 && d >= 1 && d <= 31) date = `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`; }
+  const am = t.match(/(totale(?: da pagare| fattura| documento)?|importo(?: da pagare| totale)?|netto (?:a pagare|in busta|del mese))[^\d\n]{0,40}(\d{1,3}(?:[.\s]\d{3})*,\d{2})/i);
+  const amount = am ? am[2].replace(/\s/g, '') : '';
+  const LBL = { bollette: 'Bolletta', buste: 'Busta paga', preventivi: 'Preventivo', assicurazioni: 'Polizza', salute: 'Documento medico', fisco: 'Documento fiscale', auto: 'Documento auto', casa: 'Documento casa', identita: 'Documento personale' };
+  const brand = (t.match(/\b(Enel|Eni Plenitude|A2A|Hera|Iren|Acea|Edison|Sorgenia|TIM|Vodafone|WindTre|Iliad|Fastweb|Generali|Allianz|UnipolSai|Intesa Sanpaolo|UniCredit|Poste Italiane)\b/i) || [])[1];
+  const when = date ? ` ${MESI[+date.slice(5, 7) - 1].toLowerCase()} ${date.slice(0, 4)}` : '';
+  const title = LBL[cat] ? `${LBL[cat]}${brand ? ' ' + brand : ''}${when}` : '';
+  return { cat, date, amount, title };
+}
+
+// ------------------------------------------------ scanner: foto -> foglio raddrizzato
 async function scanAdd(file) {
   if (!file) return;
-  const s = ui.sheet?.type === 'vscan' ? ui.sheet.data : null;
-  const data = s || { pages: [], enhance: true };
-  if (!s) openSheet('vscan', data);
-  data.working = true; renderSheet();
-  const pg = { file, rot: 0 };
-  await scanRender(pg, data.enhance);
-  data.pages.push(pg); data.working = false; renderSheet();
+  let data = ui.sheet?.type === 'vscan' ? ui.sheet.data : null;
+  if (!data) { data = { pages: [], mode: localStorage.getItem('vScanMode') || 'doc', step: 'pages' }; openSheet('vscan', data); }
+  data.working = 'Cerco i bordi del foglio…'; renderSheet();
+  const src = await VX.loadSource(file);
+  const pg = { file, rot: 0, quad: VX.detectQuad(src), isNew: true };
+  pg.srcW = src.width; pg.srcH = src.height; pg.srcThumb = srcPreview(src);
+  src.width = src.height = 0;
+  data.pages.push(pg); data.ci = data.pages.length - 1; data.step = 'crop'; data.working = '';
+  renderSheet();
 }
-async function scanRender(pg, enhance) {
-  const c = await VX.scanPage(pg.file, { enhance, rotate: pg.rot });
-  pg.canvas = c;
-  const t = document.createElement('canvas'), k = 240 / Math.max(c.width, c.height);
-  t.width = c.width * k; t.height = c.height * k; t.getContext('2d').drawImage(c, 0, 0, t.width, t.height);
-  pg.thumb = t.toDataURL('image/jpeg', .7);
+function srcPreview(c) { const k = Math.min(1, 1100 / Math.max(c.width, c.height)), t = document.createElement('canvas'); t.width = c.width * k; t.height = c.height * k; t.getContext('2d').drawImage(c, 0, 0, t.width, t.height); return t.toDataURL('image/jpeg', 0.8); }
+// applica ritaglio + raddrizzamento + filtro a una pagina
+async function scanProcess(pg, mode) {
+  if (!pg.raw) {
+    let src = await VX.loadSource(pg.file);
+    if (pg.rot) { const r = VX.rotateCanvas(src, pg.rot); if (r !== src) { src.width = 0; src = r; } }
+    const w = VX.warp(src, pg.quad, 2000); src.width = src.height = 0;
+    pg.raw = await new Promise(r => w.toBlob(r, 'image/jpeg', 0.92)); w.width = w.height = 0;
+  }
+  let c = await VX.loadSource(pg.raw, 4000);
+  if (pg.outRot) { const r = VX.rotateCanvas(c, pg.outRot); if (r !== c) { c.width = 0; c = r; } }
+  VX.filterPage(c, mode);
+  pg.jpeg = await VX.canvasJpeg(c, mode === 'photo' || mode === 'color' ? 0.78 : 0.7); pg.w = c.width; pg.h = c.height; pg.thumb = VX.thumb(c);
+  c.width = c.height = 0;
+}
+// maniglie del ritaglio: si trascinano col dito
+let cropDrag = null;
+document.addEventListener('pointerdown', e => {
+  const h = e.target.closest?.('.vh'); if (!h) return;
+  e.preventDefault(); cropDrag = { i: +h.dataset.h, box: h.closest('.vcrop').getBoundingClientRect() };
+  h.setPointerCapture?.(e.pointerId);
+});
+document.addEventListener('pointermove', e => {
+  if (!cropDrag || ui.sheet?.type !== 'vscan') return;
+  const d = ui.sheet.data, pg = d.pages[d.ci], b = cropDrag.box;
+  const x = Math.min(1, Math.max(0, (e.clientX - b.left) / b.width)), y = Math.min(1, Math.max(0, (e.clientY - b.top) / b.height));
+  pg.quad[cropDrag.i] = [x * pg.srcW, y * pg.srcH];
+  drawCrop(pg);
+});
+document.addEventListener('pointerup', () => { cropDrag = null; });
+function drawCrop(pg) {
+  const box = $('.vcrop'); if (!box) return;
+  const pts = pg.quad.map(([x, y]) => [x / pg.srcW * 100, y / pg.srcH * 100]);
+  box.querySelectorAll('.vh').forEach((h, i) => { h.style.left = pts[i][0] + '%'; h.style.top = pts[i][1] + '%'; });
+  box.querySelector('polygon').setAttribute('points', pts.map(p => p.join(',')).join(' '));
 }
 
 // =====================================================================  viste: BANCA
@@ -1082,29 +1356,117 @@ const SHEETS = {
       <div style="height:10px"></div><button class="btn primary" data-act="vPassSave" ${d.busy ? 'disabled' : ''}>${ICONS.check} Cambia frase</button>`,
   },
   vscan: {
-    title: () => 'Scanner',
-    body: d => `
-      <div class="vpages">${d.pages.map((p, i) => `<div class="vpage"><img src="${p.thumb}" alt=""><span>${i + 1}</span>
-        <div class="vpage-b"><button data-act="vRot" data-i="${i}">↻</button><button data-act="vDelPage" data-i="${i}">${ICONS.trash}</button></div></div>`).join('')}
-        ${d.working ? '<div class="vpage wait">Elaboro…</div>' : ''}
+    title: d => d.step === 'crop' ? 'Ritaglia il foglio' : 'Scanner',
+    body: d => {
+      if (d.step === 'crop') {
+        const pg = d.pages[d.ci], pts = pg.quad.map(([x, y]) => [x / pg.srcW * 100, y / pg.srcH * 100]);
+        return `<div class="note" style="margin-top:0">Trascina i 4 angoli sui bordi del foglio: verrà raddrizzato come in uno scanner.</div>
+          <div class="vcrop" style="aspect-ratio:${pg.srcW}/${pg.srcH}"><img src="${pg.srcThumb}" alt="" draggable="false">
+            <svg viewBox="0 0 100 100" preserveAspectRatio="none"><polygon points="${pts.map(p => p.join(',')).join(' ')}"/></svg>
+            ${pts.map((p, i) => `<span class="vh" data-h="${i}" style="left:${p[0]}%;top:${p[1]}%"></span>`).join('')}</div>
+          <div class="btns"><button class="btn ghost sm" data-act="vCropFull">Tutta la foto</button><button class="btn ghost sm" data-act="vCropAuto">Rileva bordi</button><button class="btn ghost sm" data-act="vCropRot">↻ Ruota</button></div>
+          ${d.working ? `<div class="note"><span class="spin"></span> ${esc(d.working)}</div>` : ''}
+          <div class="btns"><button class="btn ghost" data-act="vCropCancel">${pg.isNew ? 'Scarta' : 'Annulla'}</button><button class="btn primary" data-act="vCropOk" ${d.working ? 'disabled' : ''}>${ICONS.check} Conferma</button></div>`;
+      }
+      return `
+      <div class="vpages">${d.pages.map((p, i) => `<div class="vpage">${p.thumb ? `<img src="${p.thumb}" alt="" data-act="vCropEdit" data-i="${i}">` : '<i class="spin"></i>'}<span>${i + 1}</span>
+        <div class="vpage-b"><button data-act="vPageMove" data-i="${i}" ${i ? '' : 'disabled'} title="Sposta prima">‹</button><button data-act="vRot" data-i="${i}" title="Ruota">↻</button><button data-act="vCropEdit" data-i="${i}" title="Ritaglia">${ICONS.crop}</button><button data-act="vDelPage" data-i="${i}" title="Elimina">${ICONS.trash}</button></div></div>`).join('')}
         <label class="vpage add">${ICONS.camera}<span>Aggiungi pagina</span><input type="file" accept="image/*" capture="environment" id="vScanMore" hidden></label></div>
-      <div class="switch"><div class="t">Migliora documento<small>Bianco e nero ad alto contrasto, come uno scanner. Disattivalo per le foto a colori.</small></div>${toggle('vEnhance', d.enhance)}</div>
-      <div class="note">Inquadra il foglio dall'alto, su un piano scuro e ben illuminato. Le pagine diventano un unico PDF.</div>
-      <div style="height:10px"></div><button class="btn primary" data-act="vScanDone" ${d.pages.length && !d.working ? '' : 'disabled'}>${ICONS.check} Crea PDF (${d.pages.length} ${d.pages.length === 1 ? 'pagina' : 'pagine'})</button>`,
+      <div class="label">Stile</div>
+      <div class="seg">${[['doc', 'Documento'], ['color', 'Colore'], ['photo', 'Originale']].map(([k, l]) => `<button class="${d.mode === k ? 'on' : ''}" data-act="vScanMode" data-m="${k}">${l}</button>`).join('')}</div>
+      <div class="note">${d.mode === 'doc' ? 'Carta bianca e testo nero, ombre eliminate: come una fotocopia.' : d.mode === 'color' ? 'Mantiene i colori (timbri, loghi) ma schiarisce la carta.' : 'La foto raddrizzata, senza ritocchi.'} Al salvataggio il testo viene letto sul telefono: il PDF sarà ricercabile e potrai trovarlo cercando una parola.</div>
+      ${d.working ? `<div class="note"><span class="spin"></span> ${esc(d.working)}</div>` : ''}
+      <div style="height:10px"></div><button class="btn primary" data-act="vScanDone" ${d.pages.length && !d.working && d.pages.every(p => p.jpeg) ? '' : 'disabled'}>${ICONS.check} Salva PDF (${d.pages.length} ${d.pages.length === 1 ? 'pagina' : 'pagine'})</button>`;
+    },
   },
   vdoc: {
-    title: d => d.editId ? 'Modifica documento' : 'Nuovo documento',
+    title: d => d.editId ? 'Dettagli documento' : 'Nuovo documento',
     body: d => `
-      ${d.editId ? '' : `<div class="vfile">${ICONS.file}<div><b>${esc(d.name)}</b><small>${fmtSize(d.bytes?.length || 0)} · verrà cifrato sul telefono</small></div></div>`}
+      ${d.editId ? '' : `<div class="vfile">${ICONS.file}<div><b>${esc(d.name)}</b><small>${fmtSize(d.bytes?.length || 0)}${d.pages ? ` · ${d.pages} pagine` : ''} · verrà cifrato sul telefono${d.text ? ' · testo letto ✓' : ''}</small></div></div>`}
       <div class="label">Titolo</div><input class="input" data-bind="sheet.data.title" value="${esc(d.title || '')}" placeholder="Es. Bolletta luce novembre">
-      <div class="label">Categoria</div>
+      <div class="label">Cartella</div>
+      <button class="vpick" data-act="vDocFolder">${ICONS.folder}<span>${esc(pathTxt(d.folder) || 'Archivio (principale)')}</span>${ICONS.chev}</button>
+      <div class="label">Tipo</div>
       <div class="seg">${DOC_CATS().map(([k, l]) => `<button class="${d.cat === k ? 'on' : ''}" data-act="vPickCat" data-cat="${k}">${esc(l)}</button>`).join('')}</div>
       <div class="row"><div><div class="label">Data documento</div><input class="input" type="date" data-bind="sheet.data.date" value="${d.date || ''}"></div>
         <div><div class="label">Importo € <small>opz.</small></div><input class="input" inputmode="decimal" data-bind="sheet.data.amount" value="${esc(d.amount || '')}" placeholder="0,00"></div></div>
       <div class="label">Scadenza <small>opzionale · es. pagamento, rinnovo polizza</small></div><input class="input" type="date" data-bind="sheet.data.due" value="${d.due || ''}">
       <div class="label">Note <small>opzionale</small></div><input class="input" data-bind="sheet.data.notes" value="${esc(d.notes || '')}">
-      ${d.busy ? `<div class="note">${ICONS.lock} ${esc(d.busy)}</div>` : ''}
+      ${d.busy ? `<div class="note"><span class="spin"></span> ${esc(d.busy)}</div>` : ''}
       <div style="height:14px"></div><button class="btn primary" data-act="vDocSave" ${d.busy ? 'disabled' : ''}>${ICONS.shield} ${d.editId ? 'Salva' : 'Cifra e archivia'}</button>`,
+  },
+  vupload: {
+    title: () => 'Carica',
+    body: () => `
+      <div class="note" style="margin-top:0">Verrà salvato in: <b>${esc(pathTxt(VS.cur) || 'Archivio')}</b></div>
+      <label class="vopt">${ICONS.file}<div><b>File</b><small>Uno o più file insieme: PDF, Word, Excel, foto…</small></div><input type="file" multiple id="vFiles" hidden></label>
+      ${isIOS() ? '' : `<label class="vopt">${ICONS.folder}<div><b>Cartella intera</b><small>Con tutte le sottocartelle</small></div><input type="file" webkitdirectory multiple id="vDir" hidden></label>`}
+      <label class="vopt">${ICONS.zip}<div><b>Cartella compressa (.zip)</b><small>Viene ricreata con sottocartelle e file</small></div><input type="file" accept=".zip,application/zip" id="vZip" hidden></label>
+      ${isIOS() ? `<div class="note"><b>Per caricare una cartella da iPhone:</b> apri l'app <b>File</b>, tieni premuto sulla cartella › <b>Comprimi</b>. Poi scegli qui "Cartella compressa" e seleziona lo ZIP: verrà ricreata identica, con tutte le sottocartelle.</div>` : '<div class="note">Puoi anche trascinare file e cartelle direttamente sulla lista dell\'archivio.</div>'}`,
+  },
+  vprog: {
+    title: d => d.finished ? 'Caricamento completato' : 'Caricamento…',
+    body: d => `
+      <div class="vbar" style="height:10px"><i style="width:${(d.done / Math.max(1, d.total) * 100).toFixed(1)}%"></i></div>
+      <div class="note">${d.done} di ${d.total}${d.skipped ? ` · ${d.skipped} saltati (vuoti o oltre 38 MB)` : ''}</div>
+      ${d.finished ? `<div style="height:8px"></div><button class="btn primary" data-act="closeSheet">${ICONS.check} Fatto</button>
+        <div class="note">Il testo di scansioni e foto verrà letto in sottofondo per la ricerca.</div>` : `<div class="note" style="word-break:break-all"><span class="spin"></span> ${esc(d.label)}</div>
+        <div class="note">Tieni l'app aperta finché non ha finito. Ogni file viene cifrato sul telefono prima dell'invio.</div>
+        <button class="btn ghost sm" style="width:100%" data-act="vProgStop">Interrompi</button>`}`,
+  },
+  vmenu: {
+    title: d => d.kind === 'folder' ? (fById(d.id)?.name || 'Cartella') : (VS.docs.find(x => x.id === d.id)?.m.title || 'Documento'),
+    body: d => d.kind === 'folder' ? `
+      <div class="vmenu">
+        <button data-act="vGo" data-id="${d.id}">${ICONS.folder} Apri</button>
+        <button data-act="vRenameOpen" data-kind="folder" data-id="${d.id}">${ICONS.edit} Rinomina</button>
+        <button data-act="vMoveOne" data-kind="folder" data-id="${d.id}">${ICONS.move} Sposta in…</button>
+        <button data-act="vNewFolder" data-parent="${d.id}">${ICONS.folderPlus} Nuova sottocartella</button>
+        <button data-act="vDelOpen" data-kind="folder" data-id="${d.id}" class="neg">${ICONS.trash} Elimina</button>
+      </div>` : `
+      <div class="vmenu">
+        ${d.inviewer ? '' : `<button data-act="vOpen" data-id="${d.id}">${ICONS.file} Apri</button>`}
+        <button data-act="vRenameOpen" data-kind="doc" data-id="${d.id}">${ICONS.edit} Rinomina</button>
+        <button data-act="vMoveOne" data-kind="doc" data-id="${d.id}">${ICONS.move} Sposta in…</button>
+        <button data-act="vEdit" data-id="${d.id}">${ICONS.cal} Dettagli (tipo, data, importo, scadenza)</button>
+        <button data-act="vOpenText" data-id="${d.id}">${ICONS.search} Testo riconosciuto</button>
+        <button data-act="vDelOpen" data-kind="doc" data-id="${d.id}" class="neg">${ICONS.trash} Elimina</button>
+      </div>`,
+  },
+  vrename: {
+    title: d => d.kind === 'new' ? 'Nuova cartella' : 'Rinomina',
+    body: d => `
+      ${d.kind === 'new' ? `<div class="note" style="margin-top:0">Dentro: <b>${esc(pathTxt(d.parent) || 'Archivio')}</b></div>` : ''}
+      <input class="input" id="vName" data-bind="sheet.data.name" value="${esc(d.name || '')}" placeholder="${d.kind === 'doc' ? 'Nome documento' : 'Nome cartella'}" autocomplete="off">
+      <div style="height:12px"></div><button class="btn primary" data-act="vRenameSave">${ICONS.check} ${d.kind === 'new' ? 'Crea' : 'Salva'}</button>`,
+  },
+  vmove: {
+    title: d => d.pick ? 'Scegli la cartella' : `Sposta ${d.items.length === 1 ? (d.items[0].kind === 'folder' ? '“' + esc(fById(d.items[0].id)?.name || '') + '”' : '“' + esc(VS.docs.find(x => x.id === d.items[0].id)?.m.title || '') + '”') : d.items.length + ' elementi'}`,
+    body: d => {
+      const blocked = new Set(); for (const it of d.items || []) if (it.kind === 'folder') { blocked.add(it.id); descendants(it.id).forEach(x => blocked.add(x)); }
+      const node = (id, depth) => {
+        const kids = subFolders(id).filter(f => !blocked.has(f.id)), open = d.open.includes(id) || !id;
+        return `<div class="vtree-r ${d.target === id ? 'on' : ''}" style="padding-left:${8 + depth * 16}px">
+            ${kids.length ? `<button class="vtw ${open ? 'open' : ''}" data-act="vTreeOpen" data-id="${id}">${ICONS.chev}</button>` : '<span class="vtw"></span>'}
+            <button class="vtn" data-act="vTreePick" data-id="${id}">${id ? ICONS.folder : ICONS.shield}<span>${id ? esc(fById(id).name) : 'Archivio (principale)'}</span></button></div>
+          ${open ? kids.map(f => node(f.id, depth + 1)).join('') : ''}`;
+      };
+      return `<div class="vtree">${node('', 0)}</div>
+        <button class="btn ghost sm" style="width:100%;margin-top:8px" data-act="vTreeNew">${ICONS.folderPlus} Nuova cartella in “${esc(d.target ? fById(d.target)?.name : 'Archivio')}”</button>
+        <div style="height:10px"></div><button class="btn primary" data-act="vMoveDo">${ICONS.check} ${d.pick ? 'Scegli' : 'Sposta qui'}</button>`;
+    },
+  },
+  vdelete: {
+    title: () => 'Elimina',
+    body: d => {
+      const folders = d.items.filter(i => i.kind === 'folder'), docs = d.items.filter(i => i.kind === 'doc');
+      const inside = folders.reduce((a, it) => { const c = countIn(it.id); return { docs: a.docs + c.docs, folders: a.folders + c.folders }; }, { docs: 0, folders: 0 });
+      const what = [docs.length ? `${docs.length} ${docs.length === 1 ? 'documento' : 'documenti'}` : '', folders.length ? `${folders.length} ${folders.length === 1 ? 'cartella' : 'cartelle'}` : ''].filter(Boolean).join(' e ');
+      return `<div class="note" style="margin-top:0">Stai eliminando <b>${what}</b>.${inside.docs || inside.folders ? ` Dentro ${folders.length === 1 ? 'la cartella' : 'le cartelle'} ci sono <b>${inside.docs} documenti</b>${inside.folders ? ` e ${inside.folders} sottocartelle` : ''}.` : ''}</div>
+        ${folders.length && (inside.docs || inside.folders) ? `<button class="btn ghost" data-act="vDelDo" data-keep="1">${ICONS.folder} Elimina solo ${folders.length === 1 ? 'la cartella' : 'le cartelle'}, sposta il contenuto un livello sopra</button><div style="height:8px"></div>` : ''}
+        <button class="btn danger" data-act="vDelDo">${ICONS.trash} Elimina ${inside.docs || inside.folders ? 'tutto, contenuto compreso' : 'definitivamente'}</button>
+        <div class="note">I documenti eliminati non si possono recuperare.</div>`;
+    },
   },
   pin: {
     title: () => 'Cambia PIN',
@@ -1581,16 +1943,160 @@ const A = {
     } catch (e) { d.busy = ''; renderSheet(); }
   },
   vResetOpen() { openSheet('vreset', { pin: '' }); },
+  vLock() { lockVault('Chiuso'); },
   async vReset() {
     if (!confirm('Eliminare per sempre tutti i documenti dell’archivio?')) return;
     await api('POST', '/api/vault/reset', { pin: ui.sheet.data.pin });
-    VX.closeMaster(); VS.vtoken = null; VS.docs = null; localStorage.removeItem('vaultDev');
+    VX.closeMaster(); VS.vtoken = null; VS.docs = null; VS.folders = []; localStorage.removeItem('vaultDev');
     closeSheet(); await vaultEnter(); toast('ARCHIVIO ELIMINATO', '');
   },
-  vLock() { lockVault('Chiuso'); },
-  vCat(d) { VS.cat = d.cat; renderPanel(true); },
+  vOpen(d) { if (ui.sheet) closeSheet(); openViewer(d.id); },
+  vOpenText(d) { closeSheet(); openViewer(d.id, true); },
+  vViewTab(d) {
+    const v = $('#viewer'); if (!v) return;
+    v.querySelectorAll('.vw-tabs button').forEach(b => b.classList.toggle('on', b.dataset.t === d.t));
+    v.querySelector('.vw-body').hidden = d.t === 'txt'; v.querySelector('.vw-text').hidden = d.t !== 'txt';
+    const doc = VS.docs.find(x => x.id === VS.view?.id); if (doc && d.t === 'txt') fillViewerText(doc);
+  },
+  async vCopyText() { const doc = VS.docs.find(x => x.id === VS.view?.id); try { await navigator.clipboard.writeText(doc?.text || ''); toast('COPIATO', 'Testo negli appunti'); } catch {} },
+  vGo(d) { VS.cur = d.id || ''; VS.q = ''; if (ui.vs) ui.vs.q = ''; if (ui.sheet) closeSheet(); renderPanel(false); },
+  vSort(d) { VS.sort = d.s; localStorage.setItem('vSort', d.s); renderPanel(true); },
+  vSelToggle() { VS.sel = VS.sel ? null : new Set(); renderPanel(true); },
+  vSelItem(d) { const k = (d.kind === 'folder' ? 'f:' : 'd:') + d.id; VS.sel.has(k) ? VS.sel.delete(k) : VS.sel.add(k); renderPanel(true); },
+  vSelAll() {
+    const all = [...subFolders(VS.cur).map(f => 'f:' + f.id), ...docsIn(VS.cur).map(x => 'd:' + x.id)];
+    VS.sel = VS.sel.size === all.length ? new Set() : new Set(all); renderPanel(true);
+  },
+  vSelMove() { const items = [...VS.sel].map(k => ({ kind: k[0] === 'f' ? 'folder' : 'doc', id: k.slice(2) })); openSheet('vmove', { items, target: VS.cur, open: folderPath(VS.cur).map(f => f.id) }); },
+  vSelDel() { const items = [...VS.sel].map(k => ({ kind: k[0] === 'f' ? 'folder' : 'doc', id: k.slice(2) })); openSheet('vdelete', { items }); },
+  vMenu(d) { openSheet('vmenu', { kind: d.kind, id: d.id, inviewer: !!d.inviewer }); },
+  vNewFolder(d) { openSheet('vrename', { kind: 'new', parent: d.parent ?? VS.cur, name: '' }); setTimeout(() => $('#vName')?.focus(), 50); },
+  vRenameOpen(d) {
+    const name = d.kind === 'folder' ? fById(d.id)?.name : VS.docs.find(x => x.id === d.id)?.m.title;
+    openSheet('vrename', { kind: d.kind, id: d.id, name }); setTimeout(() => { const i = $('#vName'); i?.focus(); i?.select(); }, 50);
+  },
+  async vRenameSave() {
+    const d = ui.sheet.data, name = (d.name || '').trim();
+    if (!name) return toast('MANCA IL NOME', '', 'err');
+    if (d.kind === 'new') {
+      const id = await createFolder(name, d.parent);
+      if (d.back) { const b = d.back; b.target = id; b.open = [...new Set([...b.open, d.parent, ...folderPath(id).map(f => f.id)])]; return openSheet('vmove', b); }
+      closeSheet(); toast('CARTELLA CREATA', name);
+    } else if (d.kind === 'folder') { const f = fById(d.id); f.name = name; await saveFolder(f); closeSheet(); toast('RINOMINATA', name); }
+    else { const doc = VS.docs.find(x => x.id === d.id); doc.m = { ...doc.m, title: name }; await vaultApi('PATCH', '/api/vault/docs/' + doc.id, { meta: await VX.encMeta(doc.m, doc.id) }); closeSheet(); toast('RINOMINATO', name); }
+    renderPanel(true);
+  },
+  vMoveOne(d) {
+    const it = d.kind === 'folder' ? fById(d.id) : VS.docs.find(x => x.id === d.id);
+    const from = d.kind === 'folder' ? it.parent || '' : it.m.folder || '';
+    openSheet('vmove', { items: [{ kind: d.kind, id: d.id }], target: from, open: folderPath(from).map(f => f.id) });
+  },
+  vTreeOpen(d) { const o = ui.sheet.data.open; const i = o.indexOf(d.id); i >= 0 ? o.splice(i, 1) : o.push(d.id); renderSheet(); },
+  vTreePick(d) { ui.sheet.data.target = d.id; if (d.id && !ui.sheet.data.open.includes(d.id)) ui.sheet.data.open.push(d.id); renderSheet(); },
+  vTreeNew() { const b = ui.sheet.data; openSheet('vrename', { kind: 'new', parent: b.target, name: '', back: b }); setTimeout(() => $('#vName')?.focus(), 50); },
+  async vMoveDo() {
+    const d = ui.sheet.data;
+    if (d.pick) { const b = d.pick; b.folder = d.target; return openSheet('vdoc', b); }
+    const n = await moveItems(d.items, d.target);
+    VS.sel = null; closeSheet(); closeViewer(); renderPanel(true);
+    toast('SPOSTATO', `${n} ${n === 1 ? 'elemento' : 'elementi'} in ${pathTxt(d.target) || 'Archivio'}`);
+  },
+  vDelOpen(d) { openSheet('vdelete', { items: [{ kind: d.kind, id: d.id }] }); },
+  async vDelDo(d) {
+    const r = await deleteItems(ui.sheet.data.items, !!d.keep);
+    VS.sel = null; closeSheet(); closeViewer(); renderPanel(true);
+    toast('ELIMINATO', [r.docs ? `${r.docs} documenti` : '', r.folders ? `${r.folders} cartelle` : ''].filter(Boolean).join(' · '));
+  },
+  async vSuggested() {
+    const names = ['Bollette', 'Buste paga', 'Preventivi', 'Casa', 'Assicurazioni', 'Auto', 'Salute', 'Tasse e banca', S.settings.babyName || 'Bimba', 'Documenti personali'];
+    const folders = [];
+    for (const name of names) { const id = VX.randHex(16), f = { name, parent: '' }; folders.push({ id, meta: await VX.encFolder(f, id) }); VS.folders.push({ id, by: S.me, ts: Date.now(), ...f }); }
+    await vaultBatch({ folders }); renderPanel(true); toast('CARTELLE CREATE', 'Rinominale, spostale o eliminale come vuoi');
+  },
+  vUploadOpen() { openSheet('vupload', {}); },
+  vProgStop() { ui.sheet.data.stop = true; },
+  vEdit(d) {
+    const doc = VS.docs.find(x => x.id === d.id); if (!doc) return;
+    closeViewer();
+    openSheet('vdoc', { editId: doc.id, ...doc.m, folder: doc.m.folder || '' });
+  },
+  vDocFolder() { const b = ui.sheet.data; openSheet('vmove', { pick: b, items: [], target: b.folder || '', open: folderPath(b.folder).map(f => f.id) }); },
+  vPickCat(d) { ui.sheet.data.cat = d.cat; renderSheet(); },
+  async vDocSave() {
+    const d = ui.sheet.data;
+    if (!(d.title || '').trim()) return toast('MANCA IL TITOLO', '', 'err');
+    try {
+      if (d.editId) {
+        const doc = VS.docs.find(x => x.id === d.editId);
+        const m = { ...doc.m, title: d.title.trim(), cat: d.cat, date: d.date, amount: d.amount, due: d.due, notes: d.notes, folder: d.folder || '' };
+        await vaultApi('PATCH', '/api/vault/docs/' + doc.id, { meta: await VX.encMeta(m, doc.id) });
+        doc.m = m;
+      } else {
+        await storeDoc({ bytes: d.bytes, name: d.name, mime: d.mime, text: d.text, meta: { title: d.title.trim(), cat: d.cat, date: d.date, amount: d.amount, due: d.due, notes: d.notes, folder: d.folder || '', ...(d.pages ? { pages: d.pages } : {}) }, onStep: s => { d.busy = s; renderSheet(); } });
+        d.bytes = null;
+        if (d.folder !== VS.cur) VS.cur = d.folder || '';
+        runIndexQueue();
+      }
+      closeSheet(); renderPanel(true); toast('ARCHIVIATO', `${d.title} · cifrato`);
+    } catch (e) { d.busy = ''; renderSheet(); }
+  },
+  // scanner
+  vCropFull() { const d = ui.sheet.data, pg = d.pages[d.ci]; pg.quad = [[0, 0], [pg.srcW, 0], [pg.srcW, pg.srcH], [0, pg.srcH]]; drawCrop(pg); },
+  async vCropAuto() { const d = ui.sheet.data, pg = d.pages[d.ci]; let src = await VX.loadSource(pg.file); if (pg.rot) src = VX.rotateCanvas(src, pg.rot); pg.quad = VX.detectQuad(src); src.width = 0; drawCrop(pg); },
+  async vCropRot() {
+    const d = ui.sheet.data, pg = d.pages[d.ci]; d.working = 'Ruoto…'; renderSheet();
+    pg.rot = (pg.rot + 90) % 360;
+    let src = await VX.loadSource(pg.file); src = VX.rotateCanvas(src, pg.rot);
+    pg.srcW = src.width; pg.srcH = src.height; pg.srcThumb = srcPreview(src); pg.quad = VX.detectQuad(src); src.width = 0;
+    d.working = ''; renderSheet();
+  },
+  vCropCancel() {
+    const d = ui.sheet.data, pg = d.pages[d.ci];
+    if (pg.isNew) d.pages.splice(d.ci, 1); else if (pg.oldQuad) { pg.quad = pg.oldQuad; pg.rot = pg.oldRot; }
+    d.step = 'pages'; if (!d.pages.length) return closeSheet(); renderSheet();
+  },
+  async vCropOk() {
+    const d = ui.sheet.data, pg = d.pages[d.ci];
+    d.working = 'Raddrizzo e pulisco il foglio…'; renderSheet();
+    pg.isNew = false; pg.raw = null; pg.outRot = 0;
+    await scanProcess(pg, d.mode);
+    d.working = ''; d.step = 'pages'; renderSheet();
+  },
+  vCropEdit(d) {
+    const s = ui.sheet.data, pg = s.pages[d.i];
+    pg.oldQuad = pg.quad.map(p => [...p]); pg.oldRot = pg.rot;
+    s.ci = +d.i; s.step = 'crop'; renderSheet();
+  },
+  async vRot(d) { const s = ui.sheet.data, p = s.pages[d.i]; p.outRot = ((p.outRot || 0) + 90) % 360; s.working = 'Ruoto…'; renderSheet(); await scanProcess(p, s.mode); s.working = ''; renderSheet(); },
+  vPageMove(d) { const p = ui.sheet.data.pages; const i = +d.i; if (i > 0) [p[i - 1], p[i]] = [p[i], p[i - 1]]; renderSheet(); },
+  vDelPage(d) { ui.sheet.data.pages.splice(d.i, 1); if (!ui.sheet.data.pages.length) return closeSheet(); renderSheet(); },
+  async vScanMode(d) {
+    const s = ui.sheet.data; if (s.mode === d.m) return;
+    s.mode = d.m; localStorage.setItem('vScanMode', d.m);
+    for (let i = 0; i < s.pages.length; i++) { s.working = `Applico lo stile ${i + 1}/${s.pages.length}…`; renderSheet(); await scanProcess(s.pages[i], s.mode); }
+    s.working = ''; renderSheet();
+  },
+  async vScanDone() {
+    const s = ui.sheet.data, pages = [];
+    let text = '';
+    try {
+      for (let i = 0; i < s.pages.length; i++) {
+        const p = s.pages[i];
+        s.working = `Leggo il testo · pagina ${i + 1}/${s.pages.length}${i === 0 && !VS.ocrReady ? ' (la prima volta serve qualche secondo in più)' : ''}`; renderSheet();
+        const c = await VX.loadSource(new Blob([p.jpeg], { type: 'image/jpeg' }), 4000);
+        let r = { text: '', lines: [] };
+        try { r = await VX.ocr(c); VS.ocrReady = true; } catch (e) { console.warn('ocr', e); }
+        c.width = c.height = 0;
+        text += r.text + '\n\n';
+        pages.push({ jpeg: p.jpeg, w: p.w, h: p.h, lines: r.lines });
+      }
+    } catch (e) { s.working = ''; renderSheet(); return toast('ERRORE', e.message, 'err'); }
+    const g = guessFromText(text), day = todayStr(), folder = VS.cur || '';
+    const title = g.title || (text.trim().split('\n').map(x => x.trim()).find(x => x.length > 6 && x.length < 60) || `Scansione ${fmtDate(day)}`);
+    openSheet('vdoc', { bytes: VX.makePdf(pages, title), name: `${title.replace(/[\\/:*?"<>|]+/g, '-')}.pdf`, mime: 'application/pdf', pages: pages.length, text,
+      title, cat: catForFolder(fById(folder)) || g.cat, date: g.date || day, amount: g.amount, due: '', notes: '', folder });
+  },
   vSecToggle() { ui.vSecOpen = !ui.vSecOpen; renderPanel(true); },
-  vOpen(d) { openViewer(d.id); },
   vClose() { closeViewer(); },
   async vShare(d) {
     const doc = VS.docs.find(x => x.id === d.id), bytes = VS.view?.bytes;
@@ -1600,46 +2106,7 @@ const A = {
     const url = URL.createObjectURL(file), a = document.createElement('a'); a.href = url; a.download = name; document.body.appendChild(a); a.click(); a.remove();
     setTimeout(() => URL.revokeObjectURL(url), 30000);
   },
-  vEdit(d) {
-    const doc = VS.docs.find(x => x.id === d.id); if (!doc) return;
-    closeViewer();
-    openSheet('vdoc', { editId: doc.id, ...doc.m });
-  },
-  async vDel(d) {
-    const doc = VS.docs.find(x => x.id === d.id);
-    if (!doc || !confirm(`Eliminare "${doc.m.title}" dall'archivio?`)) return;
-    await vaultApi('DELETE', '/api/vault/docs/' + d.id);
-    VS.docs = VS.docs.filter(x => x !== doc); if (VS.usage) VS.usage.used -= doc.size || 0; closeViewer(); renderPanel(true); toast('ELIMINATO', doc.m.title);
-  },
   vPickCat(d) { ui.sheet.data.cat = d.cat; renderSheet(); },
-  async vDocSave() {
-    const d = ui.sheet.data;
-    if (!(d.title || '').trim()) return toast('MANCA IL TITOLO', '', 'err');
-    try {
-      if (d.editId) {
-        const doc = VS.docs.find(x => x.id === d.editId);
-        const m = { ...doc.m, title: d.title.trim(), cat: d.cat, date: d.date, amount: d.amount, due: d.due, notes: d.notes };
-        await vaultApi('PATCH', '/api/vault/docs/' + doc.id, { meta: await VX.encMeta(m, doc.id) });
-        doc.m = m;
-      } else await saveDocument(d);
-      closeSheet(); renderPanel(true); toast('ARCHIVIATO', `${d.title} · cifrato`);
-    } catch (e) { d.busy = ''; renderSheet(); }
-  },
-  async vRot(d) { const s = ui.sheet.data, p = s.pages[d.i]; p.rot = (p.rot + 90) % 360; s.working = true; renderSheet(); await scanRender(p, s.enhance); s.working = false; renderSheet(); },
-  vDelPage(d) { ui.sheet.data.pages.splice(d.i, 1); renderSheet(); },
-  async vEnhance() {
-    const s = ui.sheet.data; s.enhance = !s.enhance; s.working = true; renderSheet();
-    for (const p of s.pages) await scanRender(p, s.enhance);
-    s.working = false; renderSheet();
-  },
-  async vScanDone() {
-    const s = ui.sheet.data; s.working = true; renderSheet();
-    const pages = [];
-    for (const p of s.pages) pages.push({ jpeg: await VX.canvasJpeg(p.canvas), w: p.canvas.width, h: p.canvas.height });
-    const pdf = VX.makePdf(pages);
-    const day = todayStr();
-    openSheet('vdoc', { bytes: pdf, name: `Scansione ${day}.pdf`, mime: 'application/pdf', title: '', cat: VS.cat || 'altro', date: day, amount: '', due: '', notes: '' });
-  },
   async vDevOn() {
     try {
       const r = await VX.passkeyCreate(me().name);
@@ -1680,6 +2147,7 @@ const A = {
     VS.info.rec = rk;
     openSheet('vsetup', { step: 2, rec, saved: false });
   },
+
   // sicurezza app
   pinOpen() { openSheet('pin', { old: '', p1: '', p2: '' }); },
   async savePin() {
@@ -1776,7 +2244,7 @@ const AFTER = {
   sheet: () => {},
   sheetAmount: () => { const i = $('#amountInput'); if (i) i.value = ui.sheet.data.amount; },
   saveRadius: () => { api('PATCH', '/api/settings', { radius: ui.settings.radius }); S.settings.radius = ui.settings.radius; delete ui.settings; },
-  vsearch: () => { VS.q = ui.vs?.q || ''; const l = $('#vlist'); if (l) l.innerHTML = vaultList(); },
+  vsearch: () => { VS.q = ui.vs?.q || ''; const l = $('#vlist'); if (l) l.innerHTML = vlistHtml(); },
   vStrength: () => { const el = $('#vStr'), st = VX.strength(ui.sheet?.data?.p1); if (el) { el.className = 'vstr s' + st.score; el.querySelector('span').textContent = st.label; } },
   savePronoun: () => { api('PATCH', '/api/users/' + S.me, { pronoun: ui._pronoun }); me().pronoun = ui._pronoun; },
 };
@@ -1817,8 +2285,25 @@ document.addEventListener('keydown', e => { if (e.key === 'Enter' && e.target.id
 // archivio: file scelti / foto scattate
 document.addEventListener('change', e => {
   const t = e.target, f = t.files?.[0];
-  if (t.id === 'vFile') pickedFile(f).catch(err => toast('ERRORE', err.message, 'err'));
+  if (['vFiles', 'vDir', 'vZip'].includes(t.id)) { const files = [...t.files]; closeSheet(); pickedFiles(files).catch(err => toast('ERRORE', err.message, 'err')); }
   if (t.id === 'vScanFirst' || t.id === 'vScanMore') scanAdd(f).catch(err => toast('ERRORE', err.message, 'err'));
+});
+// archivio: trascina file e cartelle (computer)
+async function entriesToFiles(entry, path = '') {
+  if (entry.isFile) return [await new Promise((res, rej) => entry.file(f => { f._path = path + f.name; res(f); }, rej))];
+  const reader = entry.createReader(), out = [];
+  for (;;) { const batch = await new Promise((res, rej) => reader.readEntries(res, rej)); if (!batch.length) break; for (const e of batch) out.push(...await entriesToFiles(e, path + entry.name + '/')); }
+  return out;
+}
+document.addEventListener('dragover', e => { if (ui.tab === 'archivio' && VX.isOpen()) { e.preventDefault(); document.body.classList.add('vdrop'); } });
+document.addEventListener('dragleave', e => { if (!e.relatedTarget) document.body.classList.remove('vdrop'); });
+document.addEventListener('drop', async e => {
+  document.body.classList.remove('vdrop');
+  if (ui.tab !== 'archivio' || !VX.isOpen()) return;
+  e.preventDefault();
+  const items = [...(e.dataTransfer.items || [])].map(i => i.webkitGetAsEntry?.()).filter(Boolean);
+  const files = items.length ? (await Promise.all(items.map(en => entriesToFiles(en)))).flat() : [...e.dataTransfer.files];
+  pickedFiles(files).catch(err => toast('ERRORE', err.message, 'err'));
 });
 // archivio: si richiude da solo dopo 5 minuti senza attività o 1 minuto fuori dall'app
 ['pointerdown', 'keydown', 'scroll'].forEach(ev => document.addEventListener(ev, () => { VS.lastAct = Date.now(); }, { capture: true, passive: true }));
