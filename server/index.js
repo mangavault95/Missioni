@@ -754,7 +754,7 @@ function addBaby(col, b, user) {
   const n = db.settings.babyName;
   const msg = col === 'feeds' ? `${n} ha mangiato${item.amount ? ` ${item.amount} ${item.unit}` : ''} (${item.kind})`
     : col === 'meds' ? `${n}: dato ${item.name}${item.dose ? ` ${item.dose} ${item.unit}` : ''}`
-    : col === 'sleeps' ? (item.end ? `${n}: pisolino di ${durTxt(item.end - item.ts)}` : `${n} si è addormentata 😴`)
+    : col === 'sleeps' ? (item.end ? `${n}: pisolino di ${durTxt(item.end - item.ts)}` : `${n} si è addormentata${now() - item.ts > 120000 ? ` ${durTxt(now() - item.ts)} fa` : ''} 😴`)
     : `${n}: cambio pannolino (${item.kind})`;
   push(to.id, { kind: 'baby', tag: 'baby-' + col, title: 'AGGIORNAMENTO · ' + n.toUpperCase(), body: `${msg} — registrato da ${user.name}`, silent: true });
   return item;

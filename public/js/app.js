@@ -606,9 +606,9 @@ function viewBaby() {
       <div class="tile ${feedCls}"><div class="k">Ultimo pasto</div><div class="v">${lastFeed ? ago(lastFeed.ts) : '—'}</div>
         <div class="s">${lastFeed ? `${fmtTime(lastFeed.ts)} · ${feedDesc(lastFeed)}` : 'Nessun pasto registrato'}</div></div>
       <div class="tile"><div class="k">Oggi</div><div class="v">${today.length} ${today.length === 1 ? "pasto" : "pasti"}</div><div class="s">${todayMl ? `${todayMl} ml in totale` : '&nbsp;'}</div></div>
-      <div class="tile sleep ${sleeping ? 'on' : ''}"><div class="k">${sleeping ? 'Sta dormendo' : 'Sveglia da'}</div>
+      <div class="tile sleep ${sleeping ? 'on' : ''}" ${sleeping ? `data-act="editSleep" data-id="${sl.id}"` : ''}><div class="k">${sleeping ? 'Sta dormendo' : 'Sveglia da'}</div>
         <div class="v">${sl ? dur(now - (sleeping ? sl.ts : sl.end)) : '—'}</div>
-        <div class="s">${!sl ? 'Nessun pisolino' : sleeping ? `Dalle ${fmtTime(sl.ts)}` : `Ultimo: ${dur(sl.end - sl.ts)}`}${sleptToday ? ` · oggi ${dur(sleptToday)}` : ''}</div></div>
+        <div class="s">${!sl ? 'Nessun pisolino' : sleeping ? `Dalle ${fmtTime(sl.ts)} ✎` : `Ultimo: ${dur(sl.end - sl.ts)}`}${sleptToday ? ` · oggi ${dur(sleptToday)}` : ''}</div></div>
       <div class="tile"><div class="k">Ultimo pannolino</div><div class="v">${lastDiaper ? ago(lastDiaper.ts) : '—'}</div>
         <div class="s">${lastDiaper ? `${fmtTime(lastDiaper.ts)} · ${esc(lastDiaper.kind)}` : 'Nessun cambio registrato'}</div></div>
     </div>
@@ -633,6 +633,14 @@ function viewBaby() {
       <span class="fold-ch"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg></span>
     </button>
     ${ui.qaOpen ? `<div class="fold-body">${quickSection()}</div>` : ''}`;
+}
+// avvia un pisolino in corso, anche con un inizio nel passato (la fine si registra al risveglio)
+async function startSleep(ts) {
+  const prev = (S.sleeps || []).find(x => x.end);
+  if (prev && ts < prev.end - 60000) return toast('ORARIO NON VALIDO', `Il pisolino precedente è finito alle ${fmtTime(prev.end)}`, 'err');
+  await api('POST', '/api/baby/sleeps', { ts });
+  toast('BUONA NANNA', `Dorme dalle ${fmtTime(ts)}${prev ? ` · era rimasta sveglia ${dur(Math.max(0, ts - prev.end))}` : ''}`);
+  if (ui.sheet) closeSheet(); await refresh(); renderPanel(true);
 }
 function quickUrl(params) { return `${location.origin}/api/quick?k=${S.shortcutKey}&${new URLSearchParams(params)}`; }
 function quickSection() {
@@ -1567,7 +1575,13 @@ const SHEETS = {
       ${!d.id && !d.manual ? `
         <button class="btn primary" data-act="${d.open ? 'sleepEnd' : 'sleepStart'}">${d.open ? `${ICONS.sun} Si è svegliata adesso` : `${ICONS.moon} Si è addormentata adesso`}</button>
         <div class="note">${d.open ? `Dorme dalle ${fmtTime(d.open.ts)} (${dur(Date.now() - d.open.ts)}).` : 'Il timer parte ora: quando si sveglia tocca "Si è svegliata".'}</div>
-        <button class="btn ghost sm" style="width:100%;margin-top:10px" data-act="sleepManual">Inserisci orari a mano (pisolino già finito)</button>` : `
+        ${d.open ? '' : `
+        <div class="label" style="margin-top:16px">Si è addormentata prima?</div>
+        <div class="chips">${[10, 20, 30, 45, 60].map(m => `<button class="chip" data-act="sleepAgo" data-m="${m}">${m < 60 ? m + ' min' : '1 ora'} fa</button>`).join('')}</div>
+        <div class="label">Oppure scegli l’ora di inizio</div>
+        <input class="input" type="time" data-bind="sheet.data.from" value="${d.from || ''}">
+        <div style="height:8px"></div><button class="btn ghost" data-act="sleepFrom">${ICONS.moon} Dorme da quest’ora</button>`}
+        <button class="btn ghost sm" style="width:100%;margin-top:14px" data-act="sleepManual">Pisolino già finito (inizio e fine)</button>` : `
         <div class="row"><div><div class="label">Inizio</div><input class="input" type="datetime-local" data-bind="sheet.data.start" value="${d.start}"></div></div>
         <div class="row"><div><div class="label">Fine <small>vuoto = dorme ancora</small></div><input class="input" type="datetime-local" data-bind="sheet.data.end" value="${d.end || ''}"></div></div>
         <div class="label">Note <small>opzionale</small></div><input class="input" data-bind="sheet.data.notes" value="${esc(d.notes || '')}">
@@ -1867,11 +1881,15 @@ const A = {
     closeSheet(); await refresh(); renderPanel(true);
   },
   async delBaby(d) { if (!confirm('Eliminare questa voce?')) return; await api('DELETE', `/api/baby/${d.col}/${d.id}`); if (ui.sheet) closeSheet(); await refresh(); },
-  async sleepStart() {
-    const prev = (S.sleeps || []).find(x => x.end);
-    await api('POST', '/api/baby/sleeps', { ts: Date.now() });
-    toast('BUONA NANNA', `Pisolino iniziato alle ${fmtTime(Date.now())}${prev ? ` · era sveglia da ${dur(Date.now() - prev.end)}` : ''}`);
-    if (ui.sheet) closeSheet(); await refresh(); renderPanel(true);
+  async sleepStart() { await startSleep(Date.now()); },
+  async sleepAgo(d) { await startSleep(Date.now() - Number(d.m) * 60000); },
+  async sleepFrom() {
+    const m = /^(\d{1,2}):(\d{2})/.exec(ui.sheet.data.from || '');
+    if (!m) return toast('SCEGLI L’ORA', 'Indica quando si è addormentata', 'err');
+    const t = new Date(); t.setHours(Number(m[1]), Number(m[2]), 0, 0);
+    if (t.getTime() > Date.now() + 60000) t.setDate(t.getDate() - 1); // es. ora 00:20, inizio 23:40 di ieri
+    if (Date.now() - t.getTime() > 14 * 3600000) return toast('ORARIO NON VALIDO', 'Quell’ora è nel futuro', 'err');
+    await startSleep(Math.min(t.getTime(), Date.now()));
   },
   async sleepEnd() {
     const s = await api('POST', '/api/sleep/end', { ts: Date.now() });
