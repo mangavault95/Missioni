@@ -627,6 +627,12 @@ function viewBaby() {
       <span class="fold-ch"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg></span>
     </button>
     ${ui.logOpen ? `<div class="fold-body">${babyLog()}</div>` : ''}
+    <button class="fold ${ui.cmpOpen ? 'open' : ''}" data-act="toggleCmp" style="margin-top:8px">
+      <span class="fold-ic">${ICONS.cal}</span>
+      <span class="fold-t"><b>Confronta giorni</b><small>Sonno, pasti, pannolini, medicine</small></span>
+      <span class="fold-ch"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg></span>
+    </button>
+    ${ui.cmpOpen ? `<div class="fold-body">${compareView()}</div>` : ''}
     <button class="fold ${ui.qaOpen ? 'open' : ''}" data-act="toggleQa" style="margin-top:8px">
       <span class="fold-ic">${ICONS.bell}</span>
       <span class="fold-t"><b>Pulsanti rapidi iPhone</b><small>Widget, schermata di blocco, Siri</small></span>
@@ -681,6 +687,69 @@ function logSummary() {
   const n = [S.feeds, S.meds, S.diapers, S.sleeps || []].reduce((a, c) => a + c.filter(x => x.ts >= t0).length, 0);
   return n ? `${n} ${n === 1 ? 'voce' : 'voci'} oggi · pasti, medicine, pannolini, nanna` : 'Nessuna voce oggi';
 }
+// ------------------------------------------------ resoconto giornaliero e confronto tra giorni
+const nextDay = d0 => { const d = new Date(d0); d.setDate(d.getDate() + 1); return d.getTime(); };
+const daysAgo = n => { const d = new Date(startOfDay(Date.now())); d.setDate(d.getDate() - n); return d.getTime(); };
+const hm = ms => { const m = Math.round(ms / 60000); return m < 60 ? `${m}m` : `${Math.floor(m / 60)}h${m % 60 ? ' ' + String(m % 60).padStart(2, '0') : ''}`; };
+const shortDay = t => new Date(t).toLocaleDateString('it-IT', { weekday: 'short', day: 'numeric', month: 'numeric' }).replace(',', '');
+// tutti i numeri di un giorno (il sonno a cavallo della mezzanotte è diviso tra i due giorni)
+function dayStats(d0) {
+  const d1 = nextDay(d0), inDay = x => x.ts >= d0 && x.ts < d1, now = Date.now();
+  const feeds = S.feeds.filter(inDay), diapers = S.diapers.filter(inDay), meds = S.meds.filter(inDay), sleeps = S.sleeps || [];
+  const sleep = sleeps.reduce((a, x) => a + Math.max(0, Math.min(x.end || now, d1) - Math.max(x.ts, d0)), 0);
+  const naps = sleeps.filter(inDay).length;
+  return {
+    d0, sleep, naps, feeds: feeds.length, meds: meds.length, diapers: diapers.length,
+    ml: feeds.reduce((a, f) => a + (f.unit === 'ml' ? Number(f.amount) || 0 : 0), 0),
+    pee: diapers.filter(x => x.kind !== 'cacca').length, poo: diapers.filter(x => x.kind !== 'pipì').length,
+    any: feeds.length + diapers.length + meds.length > 0 || sleep > 0,
+  };
+}
+function daySummary(d0) {
+  const s = dayStats(d0);
+  const cell = (ic, v, sub) => `<div><span>${ICONS[ic]}</span><b>${v}</b><small>${sub}</small></div>`;
+  return `<div class="daysum">
+    ${cell('moon', s.sleep ? hm(s.sleep) : '0', s.naps ? `${s.naps} ${s.naps === 1 ? 'pisolino' : 'pisolini'}` : 'sonno')}
+    ${cell('bimba', s.feeds, `${s.feeds === 1 ? 'pasto' : 'pasti'}${s.ml ? ` · ${s.ml} ml` : ''}`)}
+    ${cell('drop', s.diapers, s.diapers ? `${s.pee} pipì · ${s.poo} cacca` : 'pannolini')}
+    ${cell('pill', s.meds, s.meds === 1 ? 'medicina' : 'medicine')}
+  </div>`;
+}
+const CMP_METRICS = [
+  ['all', 'Tutto'], ['sleep', 'Sonno', hm], ['feeds', 'Pasti', String], ['ml', 'Latte', v => v + ' ml'], ['diapers', 'Pannolini', String], ['meds', 'Medicine', String],
+];
+function compareView() {
+  const c = ui.cmp = ui.cmp || { range: '7', metric: 'all', days: [daysAgo(0), daysAgo(1)] };
+  const first = Math.min(...[S.feeds, S.meds, S.diapers, S.sleeps || []].flatMap(a => a.length ? [a[a.length - 1].ts] : []));
+  if (!Number.isFinite(first)) return '<div class="muted">Ancora nessun dato da confrontare.</div>';
+  const known = [...Array(30).keys()].map(daysAgo).filter(d => d >= startOfDay(first));
+  const days = c.range === 'pick' ? known.filter(d => c.days.includes(d)) : known.slice(0, Number(c.range));
+  const rows = days.map(dayStats), today = daysAgo(0);
+  // media dei giorni completi con dati (oggi è ancora in corso, quindi escluso)
+  const full = rows.filter(r => r.any && r.d0 !== today);
+  const avg = k => full.length ? full.reduce((a, r) => a + r[k], 0) / full.length : null;
+  const num = v => String(Math.round(v * 10) / 10).replace('.', ',');
+  const chips = (list, cur, act) => `<div class="chips">${list.map(([k, l]) => `<button class="chip ${String(cur) === String(k) ? 'on' : ''}" data-act="${act}" data-v="${k}">${l}</button>`).join('')}</div>`;
+  const label = d => d === today ? 'Oggi' : shortDay(d);
+  let body;
+  if (!rows.length) body = '<div class="muted">Tocca i giorni che vuoi confrontare.</div>';
+  else if (c.metric === 'all') {
+    const tr = (name, r, fmt, cls = '') => `<tr class="${cls}"><th>${name}</th><td>${fmt(r.sleep, 'sleep')}</td><td>${fmt(r.feeds)}</td><td>${fmt(r.ml)}</td><td>${fmt(r.diapers)}</td><td>${fmt(r.meds)}</td></tr>`;
+    const val = (v, k) => k === 'sleep' ? (v ? hm(v) : '0') : num(v);
+    body = `<table class="cmp-t"><tr><th>Giorno</th><th>${ICONS.moon}<small>sonno</small></th><th>${ICONS.bimba}<small>pasti</small></th><th>${ICONS.bimba}<small>ml</small></th><th>${ICONS.drop}<small>pann.</small></th><th>${ICONS.pill}<small>medic.</small></th></tr>
+      ${rows.map(r => r.any ? tr(label(r.d0), r, val, r.d0 === today ? 'now' : '') : `<tr><th>${label(r.d0)}</th><td colspan="5" class="none">nessun dato</td></tr>`).join('')}
+      ${full.length > 1 ? tr('Media', { sleep: avg('sleep'), feeds: avg('feeds'), ml: Math.round(avg('ml')), diapers: avg('diapers'), meds: avg('meds') }, val, 'avg') : ''}</table>`;
+  } else {
+    const [k, , f] = CMP_METRICS.find(m => m[0] === c.metric), max = Math.max(1, ...rows.map(r => r[k]));
+    body = `<div class="cmp-bars">${rows.map(r => `<div class="cmp-r ${r.d0 === today ? 'now' : ''}"><span>${label(r.d0)}</span><i><u style="width:${(r[k] / max * 100).toFixed(1)}%"></u></i><b>${r.any ? f(r[k]) : '—'}</b></div>`).join('')}</div>
+      ${full.length > 1 ? `<div class="note">Media: <b>${k === 'sleep' ? hm(avg(k)) : num(k === 'ml' ? Math.round(avg(k)) : avg(k)) + (k === 'ml' ? ' ml' : '')}</b> al giorno</div>` : ''}`;
+  }
+  return `${chips([['7', '7 giorni'], ['14', '14 giorni'], ['30', '30 giorni'], ['pick', 'Scegli giorni']], c.range, 'cmpRange')}
+    ${c.range === 'pick' ? `<div class="cmp-days">${known.map(d => `<button class="chip ${c.days.includes(d) ? 'on' : ''}" data-act="cmpDay" data-v="${d}">${label(d)}</button>`).join('')}</div>` : ''}
+    ${chips(CMP_METRICS, c.metric, 'cmpMetric')}
+    ${body}
+    ${rows.some(r => r.d0 === today) ? '<div class="note">Oggi è ancora in corso e non entra nella media.</div>' : ''}`;
+}
 function babyLog() {
   const items = [
     ...S.feeds.map(x => ({ ...x, col: 'feeds', ic: 'bimba', t: 'Pasto · ' + feedDesc(x) })),
@@ -693,12 +762,12 @@ function babyLog() {
         range: `${fmtTime(x.ts)}–${x.end ? fmtTime(x.end) : 'adesso'}`,
         extra: prev ? `sveglia prima: ${dur(x.ts - prev.end)}` : '' };
     }),
-  ].filter(x => x.ts > Date.now() - (ui.logAll ? 30 : 3) * 86400000).sort((a, b) => b.ts - a.ts);
+  ].filter(x => x.ts >= daysAgo(ui.logAll ? 29 : 2)).sort((a, b) => b.ts - a.ts);
   if (!items.length) return '<div class="muted">Ancora niente. Usa i pulsanti qui sopra.</div>';
   let out = '', lastDay = '';
   for (const it of items) {
     const dk = dayKey(it.ts);
-    if (dk !== lastDay) { out += `<div class="dayhead">${fmtDay(it.ts)}</div>`; lastDay = dk; }
+    if (dk !== lastDay) { out += `<div class="dayhead">${fmtDay(it.ts)}</div>${daySummary(startOfDay(it.ts))}`; lastDay = dk; }
     out += `<div class="li" ${it.edit ? `data-act="editSleep" data-id="${it.id}"` : ''}><span class="ic">${ICONS[it.ic]}</span><div class="t"><b>${it.t}</b><small>${it.range || fmtTime(it.ts)} · ${esc(user(it.by).name)}${it.extra ? ' · ' + it.extra : ''}${it.notes ? ' · ' + esc(it.notes) : ''}</small></div>
       <button class="del" data-act="delBaby" data-col="${it.col}" data-id="${it.id}">${ICONS.trash}</button></div>`;
   }
@@ -1912,6 +1981,10 @@ const A = {
     closeSheet(); await refresh(); renderPanel(true);
   },
   logAll() { ui.logAll = true; renderPanel(true); },
+  toggleCmp() { ui.cmpOpen = !ui.cmpOpen; renderPanel(true); },
+  cmpRange(d) { ui.cmp.range = d.v; renderPanel(true); },
+  cmpMetric(d) { ui.cmp.metric = d.v; renderPanel(true); },
+  cmpDay(d) { const v = Number(d.v), l = ui.cmp.days; ui.cmp.days = l.includes(v) ? l.filter(x => x !== v) : [...l, v]; renderPanel(true); },
   async saveMedType() {
     const d = ui.sheet.data;
     if (!d.name) return toast('MANCA IL NOME', '', 'err');

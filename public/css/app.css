@@ -546,3 +546,30 @@ body.vdrop #panel { outline: 3px dashed var(--pink); outline-offset: -8px; }
 .vw-load.small { padding: 6px 4px 10px; font-size: 12.5px; }
 .vw-tabs button { width: auto; white-space: nowrap; }
 .vw-doc .dli { display: flex; gap: 8px; } .vw-doc .dli > .bul { flex: none; }
+
+/* diario: resoconto del giorno e confronto */
+.daysum { display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px; margin: 6px 0 4px; }
+.daysum > div { background: var(--field); padding: 7px 4px 6px; text-align: center; min-width: 0; }
+.daysum span { display: block; color: var(--pink); height: 15px; } .daysum svg { width: 14px; height: 14px; }
+.daysum b { display: block; font-family: var(--cond); font-weight: 800; font-size: 19px; line-height: 1.15; white-space: nowrap; }
+.daysum small { display: block; font-size: 10.5px; line-height: 1.25; color: var(--muted); }
+.cmp-days { display: flex; gap: 6px; overflow-x: auto; padding-bottom: 4px; -webkit-overflow-scrolling: touch; }
+.cmp-days .chip { flex: none; }
+.cmp-t { width: 100%; border-collapse: collapse; font-size: 13px; table-layout: fixed; font-variant-numeric: tabular-nums; }
+.cmp-t th:first-child { width: 27%; text-align: left; }
+.cmp-t th, .cmp-t td { padding: 7px 2px; text-align: center; border-bottom: 1px solid #2c2f5a; white-space: nowrap; font-weight: 500; }
+.cmp-t tr:first-child th { color: var(--muted); font-size: 11px; font-weight: 500; vertical-align: bottom; }
+.cmp-t tr:first-child svg { width: 14px; height: 14px; color: var(--pink); display: block; margin: 0 auto 2px; }
+.cmp-t tr:first-child small { display: block; font-size: 10.5px; }
+.cmp-t tr.now th { color: var(--pink); }
+.cmp-t tr.avg th, .cmp-t tr.avg td { font-weight: 800; border-top: 2px solid var(--line); border-bottom: 0; }
+.cmp-t td.none { color: var(--muted2); }
+.cmp-bars { display: flex; flex-direction: column; gap: 6px; margin-top: 6px; }
+.cmp-r { display: grid; grid-template-columns: 68px 1fr 56px; align-items: center; gap: 8px; font-size: 12.5px; }
+.cmp-r i { height: 14px; background: var(--field); display: block; }
+.cmp-r u { display: block; height: 100%; background: var(--pink); }
+.cmp-r b { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.cmp-r.now span { color: var(--pink); } .cmp-r.now u { opacity: .55; }
+.daysum svg { display: block; margin: 0 auto; }
+.fold-body > .chips { gap: 4px; }
+.fold-body > .chips .chip { padding: 0 8px; }
